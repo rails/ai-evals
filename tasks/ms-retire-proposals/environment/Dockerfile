@@ -4,7 +4,7 @@ ENV DEBIAN_FRONTEND=noninteractive LANG=C.UTF-8
 
 RUN apt-get update -qq && apt-get install -y --no-install-recommends \
       cmake pkg-config libpq-dev libvips42 imagemagick nodejs npm \
-      postgresql-17 postgresql-client-17 iproute2 util-linux procps && \
+      postgresql-17 postgresql-client-17 iproute2 curl util-linux procps && \
     rm -rf /var/lib/apt/lists/*
 
 # Postgres listens on a socket directory the agent's jail leaves visible
