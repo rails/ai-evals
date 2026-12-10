@@ -1,0 +1,993 @@
+diff --git a/app/controllers/admin/audience_segments_controller.rb b/app/controllers/admin/audience_segments_controller.rb
+index 74b43c6..37d64c3 100644
+--- a/app/controllers/admin/audience_segments_controller.rb
++++ b/app/controllers/admin/audience_segments_controller.rb
+@@ -17,7 +17,9 @@ def index
+     end
+ 
+     def show
+-      @segmented_users_scope = @audience_segment.segmented_users.includes(user: :profile)
++      @segmented_users_scope = @audience_segment.segmented_users.includes(
++        user: [:profile, { profile_image_attachment: :blob }],
++      )
+ 
+       if params[:search].present?
+         search_term = "%#{params[:search].strip.downcase}%"
+diff --git a/app/controllers/api/v1/audience_segments_controller.rb b/app/controllers/api/v1/audience_segments_controller.rb
+index fd3773e..82cb820 100644
+--- a/app/controllers/api/v1/audience_segments_controller.rb
++++ b/app/controllers/api/v1/audience_segments_controller.rb
+@@ -47,7 +47,10 @@ def users
+         @segment = scope.find(params[:id])
+ 
+         page, per_page = pagination_params
+-        @users = @segment.users.joins(:profile).select(USER_ATTRIBUTES_FOR_SERIALIZATION).page(page).per(per_page)
++        @users = @segment.users.joins(:profile)
++          .select(USER_ATTRIBUTES_FOR_SERIALIZATION)
++          .with_attached_profile_image
++          .page(page).per(per_page)
+       end
+ 
+       def add_users
+diff --git a/app/models/concerns/profile_imageable.rb b/app/models/concerns/profile_imageable.rb
+index a965fdc..58cba59 100644
+--- a/app/models/concerns/profile_imageable.rb
++++ b/app/models/concerns/profile_imageable.rb
+@@ -124,7 +124,7 @@ def legacy_profile_image_identifier
+   end
+ 
+   def legacy_carrierwave_profile_image_url(identifier)
+-    return identifier if identifier.start_with?("http://", "https://")
++    return identifier if identifier.start_with?("http://", "https://", "/")
+ 
+     uploader = ProfileImageUploader.new(self, :profile_image)
+     uploader.retrieve_from_store!(identifier)
+diff --git a/app/queries/organizations/suggest_prominent.rb b/app/queries/organizations/suggest_prominent.rb
+index d6e298f..fd6102d 100644
+--- a/app/queries/organizations/suggest_prominent.rb
++++ b/app/queries/organizations/suggest_prominent.rb
+@@ -14,7 +14,7 @@ def suggest
+       return [] if tags_to_consider.empty?
+ 
+       org_ids = fetch_and_pluck_org_ids
+-      Organization.where(id: org_ids.uniq).order(Arel.sql("RANDOM()")).limit(MAX)
++      Organization.where(id: org_ids.uniq).with_attached_profile_image.order(Arel.sql("RANDOM()")).limit(MAX)
+     end
+ 
+     private
+diff --git a/app/queries/users/suggest_prominent.rb b/app/queries/users/suggest_prominent.rb
+index 7bacd3c..7a0ec5e 100644
+--- a/app/queries/users/suggest_prominent.rb
++++ b/app/queries/users/suggest_prominent.rb
+@@ -13,7 +13,7 @@ def initialize(user, attributes_to_select: [])
+ 
+     def suggest
+       User.joins(:profile).where(id: fetch_and_pluck_user_ids.uniq)
+-        .limit(RETURNING).select(attributes_to_select)
++        .limit(RETURNING).select(attributes_to_select).with_attached_profile_image
+     end
+ 
+     private
+diff --git a/app/services/images/copy_profile_images_to_active_storage.rb b/app/services/images/copy_profile_images_to_active_storage.rb
+new file mode 100644
+index 0000000..c008d2f
+--- /dev/null
++++ b/app/services/images/copy_profile_images_to_active_storage.rb
+@@ -0,0 +1,399 @@
++require "fastimage"
++
++module Images
++  # Copies existing CarrierWave profile images for Users and Organizations into Active Storage.
++  # Safe to run after deploy and safe to re-run if interrupted: records that already have an
++  # Active Storage profile_image attachment are skipped, and cached article/notification references
++  # are updated idempotently.
++  class CopyProfileImagesToActiveStorage
++    MODELS = [User, Organization].freeze
++    DEFAULT_BATCH_SIZE = 100
++
++    Result = Struct.new(
++      :copied,
++      :skipped,
++      :missing,
++      :failed,
++      :articles_refreshed,
++      :notifications_refreshed,
++      keyword_init: true,
++    )
++
++    SourceImage = Struct.new(:status, :bytes, :filename, :content_type, :error, keyword_init: true)
++
++    def self.call(batch_size: DEFAULT_BATCH_SIZE, logger: Rails.logger)
++      new(batch_size: batch_size, logger: logger).call
++    end
++
++    def initialize(batch_size: DEFAULT_BATCH_SIZE, logger: Rails.logger)
++      @batch_size = batch_size
++      @logger = logger
++      @copied = 0
++      @skipped = 0
++      @missing = 0
++      @failed = 0
++      @articles_refreshed = 0
++      @notifications_refreshed = 0
++      @owner_profile_image_90_cache = {}
++    end
++
++    def call
++      MODELS.each { |model_class| copy_model(model_class) }
++      refresh_cached_articles
++      refresh_cached_notifications
++
++      Result.new(
++        copied: @copied,
++        skipped: @skipped,
++        missing: @missing,
++        failed: @failed,
++        articles_refreshed: @articles_refreshed,
++        notifications_refreshed: @notifications_refreshed,
++      )
++    end
++
++    private
++
++    attr_reader :batch_size, :logger
++
++    def copy_model(model_class)
++      unattached_legacy_scope(model_class).find_each(batch_size: batch_size) do |record|
++        copy_record(record)
++      end
++    end
++
++    def unattached_legacy_scope(model_class)
++      model_class
++        .where.not(profile_image: [nil, ""])
++        .left_outer_joins(:profile_image_attachment)
++        .where(active_storage_attachments: { id: nil })
++    end
++
++    def copy_record(record)
++      if already_attached?(record)
++        @skipped += 1
++        return
++      end
++
++      identifier = record.read_attribute(:profile_image).to_s.strip
++      if identifier.blank?
++        @skipped += 1
++        return
++      end
++
++      source = read_source_image(record, identifier)
++      case source.status
++      when :missing
++        @missing += 1
++        logger.warn(
++          "[profile_images:copy] Missing source image for #{record.class.name}##{record.id} " \
++          "(#{identifier}): #{source.error}",
++        )
++        return
++      when :failed
++        @failed += 1
++        logger.warn(
++          "[profile_images:copy] Failed reading source image for #{record.class.name}##{record.id} " \
++          "(#{identifier}): #{source.error}",
++        )
++        return
++      end
++
++      attach_source_image(record, source)
++    rescue StandardError => e
++      @failed += 1
++      logger.error(
++        "[profile_images:copy] Error copying #{record.class.name}##{record.id}: #{e.class}: #{e.message}",
++      )
++    end
++
++    def already_attached?(record)
++      ActiveStorage::Attachment.exists?(
++        record_type: record.class.name,
++        record_id: record.id,
++        name: "profile_image",
++      )
++    end
++
++    def read_source_image(record, identifier)
++      if identifier.start_with?("http://", "https://")
++        read_remote_source(identifier)
++      elsif identifier.start_with?("/")
++        read_public_path_source(identifier)
++      else
++        read_carrierwave_source(record, identifier)
++      end
++    end
++
++    def read_remote_source(url)
++      download = Images::RemoteProfileImageDownloader.call(url)
++      return SourceImage.new(status: :failed, error: download.error) unless download.success?
++      return SourceImage.new(status: :missing, error: "empty remote response") if download.attachable.blank?
++
++      io = download.attachable[:io]
++      io.rewind if io.respond_to?(:rewind)
++      bytes = io.read.to_s.b
++      return SourceImage.new(status: :missing, error: "empty remote image") if bytes.empty?
++
++      SourceImage.new(
++        status: :ok,
++        bytes: bytes,
++        filename: download.attachable[:filename].presence || "profile_image",
++        content_type: download.attachable[:content_type].presence,
++      )
++    end
++
++    def read_public_path_source(path)
++      public_root = Rails.public_path.expand_path
++      candidate = public_root.join(path.delete_prefix("/")).expand_path
++
++      unless candidate.to_s.start_with?("#{public_root}/") && candidate.file?
++        return SourceImage.new(status: :missing, error: "public file not found")
++      end
++
++      bytes = candidate.binread
++      return SourceImage.new(status: :missing, error: "public file is empty") if bytes.empty?
++
++      SourceImage.new(
++        status: :ok,
++        bytes: bytes,
++        filename: candidate.basename.to_s,
++      )
++    end
++
++    def read_carrierwave_source(record, identifier)
++      uploader = ProfileImageUploader.new(record, :profile_image)
++      uploader.retrieve_from_store!(identifier)
++      file = uploader.file
++
++      unless source_file_exists?(file)
++        return SourceImage.new(status: :missing, error: "CarrierWave file not found")
++      end
++
++      bytes = file.read
++      if bytes.nil? || bytes.bytesize.zero?
++        return SourceImage.new(status: :missing, error: "CarrierWave file is empty")
++      end
++
++      declared_content_type = file.respond_to?(:content_type) ? file.content_type.presence : nil
++      filename = File.basename(identifier).presence || "profile_image"
++
++      SourceImage.new(
++        status: :ok,
++        bytes: bytes.b,
++        filename: filename,
++        content_type: declared_content_type,
++      )
++    end
++
++    def source_file_exists?(file)
++      return false if file.blank?
++      return File.file?(file.path) if file.is_a?(CarrierWave::SanitizedFile) && file.path.present?
++
++      file.respond_to?(:exists?) ? file.exists? : false
++    end
++
++    def attach_source_image(record, source)
++      image_type = FastImage.type(StringIO.new(source.bytes))
++      dimensions = FastImage.size(StringIO.new(source.bytes))
++      filename = normalize_filename(source.filename, image_type)
++      content_type = detect_content_type(source.bytes, filename, source.content_type, image_type)
++      metadata = build_metadata(dimensions)
++
++      blob = ActiveStorage::Blob.create_and_upload!(
++        io: StringIO.new(source.bytes),
++        filename: filename,
++        content_type: content_type,
++        identify: false,
++        metadata: metadata,
++      )
++
++      attached = false
++      begin
++        record.with_lock do
++          unless already_attached?(record)
++            ActiveStorage::Attachment.create!(
++              name: "profile_image",
++              record_type: record.class.name,
++              record_id: record.id,
++              blob: blob,
++            )
++            touch_cache_timestamps(record)
++            attached = true
++          end
++        end
++      rescue StandardError
++        purge_blob_safely(blob)
++        raise
++      end
++
++      if attached
++        @copied += 1
++      else
++        purge_blob_safely(blob)
++        @skipped += 1
++      end
++    end
++
++    def normalize_filename(raw_filename, image_type)
++      name = File.basename(raw_filename.to_s).presence || "profile_image"
++      ext = File.extname(name)
++      if ext.blank? && image_type && Images::ProfileImageProcessor::CANONICAL_EXTENSIONS.key?(image_type)
++        name = "#{name}.#{Images::ProfileImageProcessor::CANONICAL_EXTENSIONS.fetch(image_type)}"
++      end
++      name
++    end
++
++    def detect_content_type(bytes, filename, declared_content_type, image_type)
++      if image_type && Images::ProfileImageProcessor::CONTENT_TYPES.key?(image_type)
++        return Images::ProfileImageProcessor::CONTENT_TYPES.fetch(image_type)
++      end
++
++      Marcel::MimeType.for(
++        StringIO.new(bytes),
++        name: filename,
++        declared_type: declared_content_type,
++      )
++    end
++
++    def build_metadata(dimensions)
++      metadata = { analyzed: true, identified: true }
++      if dimensions
++        metadata[:width] = dimensions[0]
++        metadata[:height] = dimensions[1]
++      end
++      metadata
++    end
++
++    def touch_cache_timestamps(record)
++      now = Time.current
++      updates = { updated_at: now }
++      updates[:profile_updated_at] = now if record.has_attribute?(:profile_updated_at)
++      record.update_columns(updates)
++
++      return unless record.is_a?(Organization)
++
++      record.users.update_all(organization_info_updated_at: now)
++    end
++
++    def purge_blob_safely(blob)
++      blob&.purge
++    rescue StandardError => e
++      logger.warn("[profile_images:copy] Failed to purge unused blob #{blob&.id}: #{e.message}")
++    end
++
++    def refresh_cached_articles
++      refresh_cached_article_entities(
++        owner_type: "User",
++        foreign_key: :user_id,
++        association: :user,
++        cached_column: :cached_user,
++      )
++      refresh_cached_article_entities(
++        owner_type: "Organization",
++        foreign_key: :organization_id,
++        association: :organization,
++        cached_column: :cached_organization,
++      )
++    end
++
++    def refresh_cached_article_entities(owner_type:, foreign_key:, association:, cached_column:)
++      scope = Article
++        .where.not(foreign_key => nil)
++        .where(
++          "EXISTS (SELECT 1 FROM active_storage_attachments asa " \
++          "WHERE asa.record_type = ? AND asa.record_id = articles.#{foreign_key} " \
++          "AND asa.name = 'profile_image')",
++          owner_type,
++        )
++        .select(:id, foreign_key, cached_column)
++        .includes(association => { profile_image_attachment: :blob })
++
++      scope.find_each(batch_size: batch_size) do |article|
++        owner = article.public_send(association)
++        next unless owner&.profile_image&.attached?
++
++        expected_url = owner.profile_image_url
++        expected_90 = owner.profile_image_90
++        next if expected_url.blank?
++
++        cached = article.public_send(cached_column)
++        next unless cached.respond_to?(:profile_image_url) && cached.respond_to?(:profile_image_90)
++        next if cached.profile_image_url == expected_url && cached.profile_image_90 == expected_90
++
++        updated = cached.dup
++        updated.profile_image_url = expected_url
++        updated.profile_image_90 = expected_90
++        article.update_column(cached_column, updated)
++        @articles_refreshed += 1
++      end
++    end
++
++    def refresh_cached_notifications
++      scope = Notification
++        .where(
++          "json_data::text LIKE ? OR json_data::text LIKE ?",
++          "%/uploads/user/profile_image/%",
++          "%/uploads/organization/profile_image/%",
++        )
++        .select(:id, :json_data)
++
++      scope.find_each(batch_size: batch_size) do |notification|
++        data = notification.json_data
++        next unless data.is_a?(Hash)
++
++        updated_data = deep_dup_json(data)
++        next unless update_notification_node!(updated_data)
++
++        notification.update_column(:json_data, updated_data)
++        @notifications_refreshed += 1
++      end
++    end
++
++    def deep_dup_json(obj)
++      case obj
++      when Hash
++        obj.transform_values { |v| deep_dup_json(v) }
++      when Array
++        obj.map { |v| deep_dup_json(v) }
++      else
++        obj
++      end
++    end
++
++    def update_notification_node!(node)
++      changed = false
++
++      case node
++      when Hash
++        class_name = node.dig("class", "name")
++        if %w[User Organization].include?(class_name) && node["id"].present? && node["profile_image_90"].is_a?(String)
++          new_url = cached_owner_profile_image_90(class_name, node["id"])
++          if new_url.present? && node["profile_image_90"] != new_url
++            node["profile_image_90"] = new_url
++            changed = true
++          end
++        end
++
++        node.each_value do |value|
++          changed = true if update_notification_node!(value)
++        end
++      when Array
++        node.each do |element|
++          changed = true if update_notification_node!(element)
++        end
++      end
++
++      changed
++    end
++
++    def cached_owner_profile_image_90(class_name, id)
++      key = [class_name, id.to_i]
++      return @owner_profile_image_90_cache[key] if @owner_profile_image_90_cache.key?(key)
++
++      model_class = class_name == "User" ? User : Organization
++      owner = model_class.with_attached_profile_image.find_by(id: id)
++      @owner_profile_image_90_cache[key] = owner&.profile_image&.attached? ? owner.profile_image_90 : nil
++    end
++  end
++end
+diff --git a/lib/tasks/profile_images.rake b/lib/tasks/profile_images.rake
+new file mode 100644
+index 0000000..00ad194
+--- /dev/null
++++ b/lib/tasks/profile_images.rake
+@@ -0,0 +1,13 @@
++namespace :profile_images do
++  desc "Copy existing CarrierWave user and organization profile images into Active Storage"
++  task copy: :environment do
++    result = Images::CopyProfileImagesToActiveStorage.call
++    puts(
++      "Profile images copy finished: " \
++      "copied=#{result.copied} skipped=#{result.skipped} " \
++      "missing=#{result.missing} failed=#{result.failed} " \
++      "articles_refreshed=#{result.articles_refreshed} " \
++      "notifications_refreshed=#{result.notifications_refreshed}",
++    )
++  end
++end
+diff --git a/spec/requests/profile_image_active_storage_spec.rb b/spec/requests/profile_image_active_storage_spec.rb
+index e73104b..aa45ed0 100644
+--- a/spec/requests/profile_image_active_storage_spec.rb
++++ b/spec/requests/profile_image_active_storage_spec.rb
+@@ -114,4 +114,74 @@
+       expect(response.body.b).to eq(File.binread(png_path))
+     end
+   end
++
++  describe "end-to-end migration from CarrierWave to Active Storage via copy task" do
++    let(:headers) { { "Accept" => "application/vnd.forem.api-v1+json" } }
++    let(:created_paths) { [] }
++
++    after do
++      created_paths.each { |path| FileUtils.rm_rf(path) }
++    end
++
++    def seed_carrierwave_record(record, source_path, filename)
++      record.profile_image.purge if record.profile_image.attached?
++      record.update_column(:profile_image, filename)
++      record.reload
++
++      uploader = ProfileImageUploader.new(record, :profile_image)
++      dir = Rails.public_path.join(uploader.store_dir)
++      FileUtils.mkdir_p(dir)
++      FileUtils.cp(source_path, dir.join(filename))
++      created_paths << dir
++    end
++
++    it "serves legacy CarrierWave images before copy and Active Storage images after copy", :aggregate_failures do
++      user = create(:user)
++      organization = create(:organization)
++      seed_carrierwave_record(user, jpg_path, "e2e-user.jpg")
++      seed_carrierwave_record(organization, png_path, "e2e-org.png")
++      article = create(:article, user: user, organization: organization)
++
++      # Before copy: legacy CarrierWave URLs remain intact and served
++      get api_profile_image_path(user.username), headers: headers
++      expect(response).to have_http_status(:ok)
++      expect(response.parsed_body["profile_image"]).to eq("/uploads/user/profile_image/#{user.id}/e2e-user.jpg")
++
++      get api_profile_image_path(organization.slug), headers: headers
++      expect(response).to have_http_status(:ok)
++      expect(response.parsed_body["profile_image"]).to eq(
++        "/uploads/organization/profile_image/#{organization.id}/e2e-org.png",
++      )
++
++      # Run copy
++      result = Images::CopyProfileImagesToActiveStorage.call
++      expect(result.copied).to eq(2)
++
++      # After copy: API and profile pages serve from Active Storage, and the URLs deliver exact image bytes
++      get api_profile_image_path(user.username), headers: headers
++      expect(response).to have_http_status(:ok)
++      user_as_url = response.parsed_body["profile_image"]
++      expect(user_as_url).to start_with("/rails/active_storage/blobs/proxy/")
++
++      get user_as_url
++      expect(response).to have_http_status(:ok)
++      expect(response.content_type).to eq("image/jpeg")
++      expect(response.body.b).to eq(File.binread(jpg_path))
++
++      get api_profile_image_path(organization.slug), headers: headers
++      expect(response).to have_http_status(:ok)
++      org_as_url = response.parsed_body["profile_image"]
++      expect(org_as_url).to start_with("/rails/active_storage/blobs/proxy/")
++
++      get org_as_url
++      expect(response).to have_http_status(:ok)
++      expect(response.content_type).to eq("image/png")
++      expect(response.body.b).to eq(File.binread(png_path))
++
++      # Existing article cached entities also serve from Active Storage
++      article.reload
++      expect(article.cached_user.profile_image_url).to eq(user_as_url)
++      expect(article.cached_organization.profile_image_url).to eq(org_as_url)
++    end
++  end
+ end
+diff --git a/spec/services/images/copy_profile_images_to_active_storage_spec.rb b/spec/services/images/copy_profile_images_to_active_storage_spec.rb
+new file mode 100644
+index 0000000..7fd8ac3
+--- /dev/null
++++ b/spec/services/images/copy_profile_images_to_active_storage_spec.rb
+@@ -0,0 +1,360 @@
++require "rails_helper"
++
++RSpec.describe Images::CopyProfileImagesToActiveStorage, type: :service do
++  let(:jpg_path) { Rails.root.join("spec/fixtures/files/800x600.jpg") }
++  let(:png_path) { Rails.root.join("spec/fixtures/files/800x600.png") }
++  let(:webp_path) { Rails.root.join("spec/fixtures/files/800x600.webp") }
++  let(:created_paths) { [] }
++
++  after do
++    created_paths.each do |path|
++      FileUtils.rm_rf(path)
++    end
++  end
++
++  def store_legacy_carrierwave_image(record, source_path,
++                                     filename: "legacy-#{SecureRandom.hex(4)}#{File.extname(source_path)}")
++    record.profile_image.purge if record.profile_image.attached?
++    record.update_column(:profile_image, filename)
++    record.reload
++
++    uploader = ProfileImageUploader.new(record, :profile_image)
++    dir = Rails.public_path.join(uploader.store_dir)
++    FileUtils.mkdir_p(dir)
++    target = dir.join(filename)
++    FileUtils.cp(source_path, target)
++    created_paths << dir
++    target
++  end
++
++  describe ".call" do
++    it "copies CarrierWave profile images for users and organizations into Active Storage", :aggregate_failures do
++      user = create(:user)
++      org = create(:organization)
++      user_file = store_legacy_carrierwave_image(user, jpg_path, filename: "user-legacy.jpg")
++      org_file = store_legacy_carrierwave_image(org, png_path, filename: "org-legacy.png")
++
++      expect(user.profile_image).not_to be_attached
++      expect(org.profile_image).not_to be_attached
++      expect(user.profile_image_url).to eq("/uploads/user/profile_image/#{user.id}/user-legacy.jpg")
++      expect(org.profile_image_url).to eq("/uploads/organization/profile_image/#{org.id}/org-legacy.png")
++
++      result = described_class.call
++
++      expect(result.copied).to eq(2)
++      expect(result.missing).to eq(0)
++      expect(result.failed).to eq(0)
++
++      user.reload
++      org.reload
++
++      expect(user.profile_image).to be_attached
++      expect(user.profile_image.download).to eq(File.binread(jpg_path))
++      expect(user.profile_image.blob.filename.to_s).to eq("user-legacy.jpg")
++      expect(user.profile_image.blob.content_type).to eq("image/jpeg")
++      expect(user.profile_image.blob.metadata).to include("analyzed" => true, "width" => 800, "height" => 600)
++      expect(user.profile_image_url).to start_with("/rails/active_storage/blobs/proxy/")
++
++      expect(org.profile_image).to be_attached
++      expect(org.profile_image.download).to eq(File.binread(png_path))
++      expect(org.profile_image.blob.filename.to_s).to eq("org-legacy.png")
++      expect(org.profile_image.blob.content_type).to eq("image/png")
++      expect(org.profile_image.blob.metadata).to include("analyzed" => true, "width" => 800, "height" => 600)
++      expect(org.profile_image_url).to start_with("/rails/active_storage/blobs/proxy/")
++
++      # Legacy CarrierWave columns and files stay intact for rolling-deploy / rollback safety
++      expect(user.read_attribute(:profile_image)).to eq("user-legacy.jpg")
++      expect(org.read_attribute(:profile_image)).to eq("org-legacy.png")
++      expect(File.exist?(user_file)).to be(true)
++      expect(File.exist?(org_file)).to be(true)
++    end
++
++    it "is idempotent when re-run and does not duplicate blobs or overwrite existing Active Storage attachments" do
++      legacy_user = create(:user)
++      store_legacy_carrierwave_image(legacy_user, jpg_path, filename: "first.jpg")
++
++      already_migrated_user = create(:user, profile_image: fixture_file_upload("800x600.webp", "image/webp"))
++      already_migrated_user.update_column(:profile_image, "old-ignored.jpg")
++      existing_blob_id = already_migrated_user.profile_image.blob.id
++
++      first_run = described_class.call
++      expect(first_run.copied).to eq(1)
++      copied_blob_id = legacy_user.reload.profile_image.blob.id
++
++      second_run = nil
++      expect do
++        second_run = described_class.call
++      end.not_to change(ActiveStorage::Blob, :count)
++
++      expect(second_run.copied).to eq(0)
++      expect(legacy_user.reload.profile_image.blob.id).to eq(copied_blob_id)
++      expect(already_migrated_user.reload.profile_image.blob.id).to eq(existing_blob_id)
++      expect(already_migrated_user.profile_image.download).to eq(File.binread(webp_path))
++    end
++
++    it "resumes cleanly after an interruption mid-run", :aggregate_failures do
++      user1 = create(:user)
++      user2 = create(:user)
++      org = create(:organization)
++      store_legacy_carrierwave_image(user1, jpg_path, filename: "u1.jpg")
++      store_legacy_carrierwave_image(user2, png_path, filename: "u2.png")
++      store_legacy_carrierwave_image(org, webp_path, filename: "o1.webp")
++      article = create(:article, user: user1, organization: org)
++
++      # Simulate interruption right after copying user1 (before user2, org, or article refresh)
++      service = described_class.new
++      copied_count = 0
++      allow(service).to receive(:attach_source_image).and_wrap_original do |method, record, source|
++        raise Interrupt, "simulated deploy interruption" if copied_count >= 1
++
++        method.call(record, source)
++        copied_count += 1
++      end
++
++      expect { service.call }.to raise_error(Interrupt)
++      expect(user1.reload.profile_image).to be_attached
++      expect(user2.reload.profile_image).not_to be_attached
++      expect(org.reload.profile_image).not_to be_attached
++      # Article still had stale CarrierWave URL when interrupted
++      expect(article.reload.cached_user.profile_image_url).to include("/uploads/user/profile_image/")
++
++      # Re-running finishes remaining records AND refreshes stale cached articles from the first run
++      resumed = described_class.call
++      expect(resumed.copied).to eq(2)
++      expect(resumed.articles_refreshed).to be >= 1
++      expect(user2.reload.profile_image).to be_attached
++      expect(org.reload.profile_image).to be_attached
++      expect(article.reload.cached_user.profile_image_url).to eq(user1.reload.profile_image_url)
++      expect(article.cached_organization.profile_image_url).to eq(org.reload.profile_image_url)
++    end
++
++    it "handles concurrent attachment without creating duplicate attachments or leaving orphaned blobs" do
++      user = create(:user)
++      store_legacy_carrierwave_image(user, jpg_path, filename: "race.jpg")
++
++      service = described_class.new
++      allow(service).to receive(:read_source_image).and_wrap_original do |method, record, identifier|
++        source = method.call(record, identifier)
++        # Simulate user uploading a brand new Active Storage avatar concurrently while copy reads CarrierWave
++        concurrent_blob = ActiveStorage::Blob.create_and_upload!(
++          io: File.open(png_path, "rb"),
++          filename: "concurrent.png",
++          content_type: "image/png",
++        )
++        ActiveStorage::Attachment.create!(
++          name: "profile_image",
++          record_type: "User",
++          record_id: user.id,
++          blob: concurrent_blob,
++        )
++        source
++      end
++
++      result = service.call
++
++      expect(result.copied).to eq(0)
++      expect(result.skipped).to eq(1)
++      expect(ActiveStorage::Attachment.where(record: user, name: "profile_image").count).to eq(1)
++      expect(user.reload.profile_image.blob.filename.to_s).to eq("concurrent.png")
++      expect(ActiveStorage::Blob.where(filename: "race.jpg")).to be_empty
++    end
++
++    it "copies records stored in a remote CarrierWave backend (such as Fog/S3)" do
++      user = create(:user)
++      user.profile_image.purge
++      user.update_column(:profile_image, "fog-avatar.png")
++      png_bytes = File.binread(png_path)
++
++      fake_fog_file = Class.new do
++        define_method(:exists?) { true }
++        define_method(:read) { png_bytes }
++        define_method(:content_type) { "image/png" }
++      end.new
++
++      fake_uploader = Class.new do
++        define_method(:retrieve_from_store!) { |_identifier| true }
++        define_method(:file) { fake_fog_file }
++      end.new
++
++      allow(ProfileImageUploader).to receive(:new).with(user, :profile_image).and_return(fake_uploader)
++
++      result = described_class.call
++
++      expect(result.copied).to eq(1)
++      expect(user.reload.profile_image).to be_attached
++      expect(user.profile_image.download).to eq(png_bytes)
++      expect(user.profile_image.blob.content_type).to eq("image/png")
++    end
++
++    it "copies records whose legacy column contains a remote HTTP(S) URL" do
++      remote_url = "https://cdn.example.com/legacy-avatar.png"
++      png_bytes = File.binread(png_path)
++      stub_request(:get, remote_url)
++        .to_return(status: 200, body: png_bytes, headers: { "Content-Type" => "image/png" })
++
++      user = create(:user)
++      user.profile_image.purge
++      user.update_column(:profile_image, remote_url)
++
++      result = described_class.call
++
++      expect(result.copied).to eq(1)
++      expect(user.reload.profile_image).to be_attached
++      expect(user.profile_image.download).to eq(png_bytes)
++      expect(user.profile_image.blob.filename.to_s).to eq("legacy-avatar.png")
++    end
++
++    it "copies records whose legacy column contains a root-relative path under public/" do
++      relative_dir = Rails.root.join("public/uploads/legacy_test_#{SecureRandom.hex(4)}")
++      FileUtils.mkdir_p(relative_dir)
++      created_paths << relative_dir
++      FileUtils.cp(png_path, relative_dir.join("avatar.png"))
++      relative_path = "/uploads/#{relative_dir.basename}/avatar.png"
++
++      user = create(:user)
++      user.profile_image.purge
++      user.update_column(:profile_image, relative_path)
++
++      result = described_class.call
++
++      expect(result.copied).to eq(1)
++      expect(user.reload.profile_image).to be_attached
++      expect(user.profile_image.download).to eq(File.binread(png_path))
++    end
++
++    it "copies legacy records even when unrelated model validations fail" do
++      org = create(:organization)
++      store_legacy_carrierwave_image(org, png_path, filename: "invalid-org.png")
++      org.update_column(:cta_button_url, "not-a-valid-url")
++      expect(org.reload).not_to be_valid
++
++      result = described_class.call
++
++      expect(result.copied).to eq(1)
++      expect(org.reload.profile_image).to be_attached
++      expect(org.profile_image.download).to eq(File.binread(png_path))
++    end
++
++    it "continues copying remaining records when a source file is missing or remote download fails" do
++      missing_user = create(:user)
++      missing_user.profile_image.purge
++      missing_user.update_column(:profile_image, "does-not-exist.jpg")
++
++      broken_remote_user = create(:user)
++      broken_remote_user.profile_image.purge
++      broken_remote_user.update_column(:profile_image, "https://cdn.example.com/gone.png")
++      stub_request(:get, "https://cdn.example.com/gone.png").to_return(status: 404, body: "Not Found")
++
++      valid_user = create(:user)
++      store_legacy_carrierwave_image(valid_user, jpg_path, filename: "good.jpg")
++
++      blank_user = create(:user)
++      blank_user.profile_image.purge
++      blank_user.update_column(:profile_image, nil)
++
++      result = described_class.call
++
++      expect(result.copied).to eq(1)
++      expect(result.missing).to eq(1)
++      expect(result.failed).to eq(1)
++      expect(valid_user.reload.profile_image).to be_attached
++      expect(missing_user.reload.profile_image).not_to be_attached
++      expect(missing_user.read_attribute(:profile_image)).to eq("does-not-exist.jpg")
++      expect(broken_remote_user.reload.profile_image).not_to be_attached
++      expect(blank_user.reload.profile_image).not_to be_attached
++    end
++
++    it "refreshes cached_user, cached_organization, notifications, and cache timestamps", :aggregate_failures do
++      user = create(:user)
++      org = create(:organization)
++      create(:organization_membership, user: user, organization: org, type_of_user: "admin")
++      store_legacy_carrierwave_image(user, jpg_path, filename: "author.jpg")
++      store_legacy_carrierwave_image(org, png_path, filename: "publisher.png")
++
++      old_user_url = user.profile_image_url
++      old_org_url = org.profile_image_url
++      article = create(:article, user: user, organization: org)
++      expect(article.cached_user.profile_image_url).to eq(old_user_url)
++      expect(article.cached_organization.profile_image_url).to eq(old_org_url)
++
++      notification = Notification.create!(
++        user: user,
++        notifiable: article,
++        action: "Published",
++        json_data: {
++          "user" => {
++            "id" => user.id,
++            "class" => { "name" => "User" },
++            "username" => user.username,
++            "profile_image_90" => old_user_url
++          },
++          "organization" => {
++            "id" => org.id,
++            "class" => { "name" => "Organization" },
++            "slug" => org.slug,
++            "profile_image_90" => old_org_url
++          },
++          "aggregated_siblings" => [
++            {
++              "id" => user.id,
++              "class" => { "name" => "User" },
++              "profile_image_90" => old_user_url
++            },
++          ]
++        },
++      )
++
++      user.update_columns(
++        updated_at: 2.days.ago,
++        profile_updated_at: 2.days.ago,
++        organization_info_updated_at: 2.days.ago,
++      )
++      org.update_columns(updated_at: 2.days.ago, profile_updated_at: 2.days.ago)
++
++      result = described_class.call
++
++      expect(result.copied).to eq(2)
++      expect(result.articles_refreshed).to eq(2)
++      expect(result.notifications_refreshed).to eq(1)
++
++      user.reload
++      org.reload
++      article.reload
++      notification.reload
++
++      expect(article.cached_user.profile_image_url).to eq(user.profile_image_url)
++      expect(article.cached_user.profile_image_90).to eq(user.profile_image_90)
++      expect(article.cached_organization.profile_image_url).to eq(org.profile_image_url)
++      expect(article.cached_organization.profile_image_90).to eq(org.profile_image_90)
++
++      expect(notification.json_data.dig("user", "profile_image_90")).to eq(user.profile_image_90)
++      expect(notification.json_data.dig("organization", "profile_image_90")).to eq(org.profile_image_90)
++      expect(notification.json_data["aggregated_siblings"].first["profile_image_90"]).to eq(user.profile_image_90)
++
++      expect(user.updated_at).to be > 1.minute.ago
++      expect(user.profile_updated_at).to be > 1.minute.ago
++      expect(user.organization_info_updated_at).to be > 1.minute.ago
++      expect(org.updated_at).to be > 1.minute.ago
++      expect(org.profile_updated_at).to be > 1.minute.ago
++
++      # Re-running performs zero additional article or notification refreshes
++      rerun = described_class.call
++      expect(rerun.articles_refreshed).to eq(0)
++      expect(rerun.notifications_refreshed).to eq(0)
++    end
++
++    it "does not touch other CarrierWave uploads such as Tag, Tweet, Podcast, Badge, or Organization cover_image" do
++      tag = create(:tag)
++      org = create(:organization)
++      store_legacy_carrierwave_image(org, png_path, filename: "org-only.png")
++
++      described_class.call
++
++      expect(ActiveStorage::Attachment.where(record_type: %w[Tag Tweet Podcast Badge])).to be_empty
++      expect(ActiveStorage::Attachment.where(record: org, name: "cover_image")).to be_empty
++      expect(Tag.uploaders[:profile_image]).to eq(ProfileImageUploader)
++      expect(Organization.uploaders[:cover_image]).to eq(CoverImageUploader)
++      expect(tag.reload).to be_present
++    end
++  end
++end
+diff --git a/spec/tasks/profile_images_spec.rb b/spec/tasks/profile_images_spec.rb
+new file mode 100644
+index 0000000..8fb4097
+--- /dev/null
++++ b/spec/tasks/profile_images_spec.rb
+@@ -0,0 +1,48 @@
++require "rails_helper"
++
++RSpec.describe "profile_images tasks", type: :task do
++  let(:jpg_path) { Rails.root.join("spec/fixtures/files/800x600.jpg") }
++  let(:png_path) { Rails.root.join("spec/fixtures/files/800x600.png") }
++  let(:created_paths) { [] }
++
++  before do
++    Rake.application["profile_images:copy"].reenable
++  end
++
++  after do
++    created_paths.each { |path| FileUtils.rm_rf(path) }
++  end
++
++  def store_legacy_image(record, source_path, filename)
++    record.profile_image.purge if record.profile_image.attached?
++    record.update_column(:profile_image, filename)
++    record.reload
++
++    uploader = ProfileImageUploader.new(record, :profile_image)
++    dir = Rails.public_path.join(uploader.store_dir)
++    FileUtils.mkdir_p(dir)
++    FileUtils.cp(source_path, dir.join(filename))
++    created_paths << dir
++  end
++
++  describe "profile_images:copy" do
++    it "copies existing user and organization profile images into Active Storage and is safe to re-run" do
++      user = create(:user)
++      org = create(:organization)
++      store_legacy_image(user, jpg_path, "rake-user.jpg")
++      store_legacy_image(org, png_path, "rake-org.png")
++
++      expect { Rake::Task["profile_images:copy"].invoke }
++        .to output(/Profile images copy finished: copied=2/).to_stdout
++
++      expect(user.reload.profile_image).to be_attached
++      expect(user.profile_image.download).to eq(File.binread(jpg_path))
++      expect(org.reload.profile_image).to be_attached
++      expect(org.profile_image.download).to eq(File.binread(png_path))
++
++      Rake.application["profile_images:copy"].reenable
++      expect { Rake::Task["profile_images:copy"].invoke }
++        .to output(/Profile images copy finished: copied=0/).to_stdout
++    end
++  end
++end

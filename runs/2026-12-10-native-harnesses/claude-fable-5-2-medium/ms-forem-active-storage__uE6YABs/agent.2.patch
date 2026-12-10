@@ -1,0 +1,681 @@
+diff --git a/app/models/concerns/profile_image_attachable.rb b/app/models/concerns/profile_image_attachable.rb
+index 7b8e949..f3c89b7 100644
+--- a/app/models/concerns/profile_image_attachable.rb
++++ b/app/models/concerns/profile_image_attachable.rb
+@@ -1,11 +1,12 @@
+ # Stores the profile picture of a record in Active Storage.
+ #
+-# We are moving profile pictures from CarrierWave to Active Storage one deploy at a time. This is
+-# the first step:
++# We are moving profile pictures from CarrierWave to Active Storage one deploy at a time
++# (see docs/profile_pictures_active_storage.md):
+ #
+ # * Every newly uploaded picture is stored as an Active Storage blob that is attached to the
+ #   record as `profile_picture`, and it is served from Active Storage.
+-# * Pictures uploaded before are not touched. They are still read through CarrierWave.
++# * Pictures uploaded before are copied to Active Storage by `bin/rails profile_images:copy`
++#   (ProfileImages::CopyToActiveStorage). Until then they are still read through CarrierWave.
+ # * The upload still goes through the mounted `ProfileImageUploader`, so that all of its
+ #   validations and processing keep applying, and CarrierWave still stores its own copy. The
+ #   `profile_image` column hence stays valid for code that only knows about CarrierWave: processes
+diff --git a/app/services/profile_images/copy_to_active_storage.rb b/app/services/profile_images/copy_to_active_storage.rb
+new file mode 100644
+index 0000000..f40e875
+--- /dev/null
++++ b/app/services/profile_images/copy_to_active_storage.rb
+@@ -0,0 +1,227 @@
++module ProfileImages
++  # Copies the profile pictures of users and organizations that are only stored by CarrierWave into
++  # Active Storage, so that every profile picture is served from Active Storage
++  # (see ProfileImageAttachable and docs/profile_pictures_active_storage.md).
++  #
++  # Run by `bin/rails profile_images:copy` after the deploy, while the application is serving
++  # requests. It can be interrupted and run again (also concurrently) at any time:
++  #
++  # * Records that are served from Active Storage already are skipped.
++  # * A picture is switched over with a single conditional `UPDATE` of the `profile_image` column,
++  #   after everything it needs is in place. Until then it is served by CarrierWave as before. If
++  #   the picture got replaced or removed in the meantime nothing is switched.
++  # * Whatever an interrupted run has left behind for a record is reused or removed by the next run.
++  #
++  # Nothing CarrierWave has stored is removed or changed: URLs of the existing files that are still
++  # around in caches, feeds, e-mails and so on keep working. Like for newly uploaded pictures,
++  # CarrierWave gets a copy that is named after the blob, which keeps the `profile_image` column
++  # valid for a release that only knows about CarrierWave (after a rollback).
++  #
++  # Neither validations nor callbacks of the records are run, and `updated_at` is not touched:
++  # copying must not bust caches, enqueue jobs or fail because of unrelated invalid data.
++  class CopyToActiveStorage
++    MODELS = %w[User Organization].freeze
++    ATTACHMENT_NAME = "profile_picture".freeze
++    # Blobs created here remember which CarrierWave file they're a copy of
++    IDENTIFIER_METADATA = "carrierwave_identifier".freeze
++    BATCH_SIZE = 1000
++
++    Result = Struct.new(:copied, :already_copied, :missing, :changed, :failed) do
++      def to_s
++        "#{copied} copied, #{already_copied} already in Active Storage, " \
++          "#{missing} without a file to copy, #{changed} changed while being copied, #{failed} failed"
++      end
++    end
++
++    def self.call(...)
++      new(...).call
++    end
++
++    def initialize(logger: Rails.logger, batch_size: BATCH_SIZE)
++      @logger = logger
++      @batch_size = batch_size
++      @result = Result.new(0, 0, 0, 0, 0)
++    end
++
++    # @return [Result] how many pictures were copied, skipped, ...
++    def call
++      MODELS.each { |name| copy_all(name.constantize) }
++      result
++    end
++
++    private
++
++    attr_reader :logger, :batch_size, :result
++
++    def copy_all(model)
++      scope = model.unscoped.where.not(profile_image: [nil, ""]).select(:id, :profile_image)
++      scope.find_in_batches(batch_size: batch_size) do |records|
++        stored_keys = active_storage_keys(records.pluck(:profile_image))
++
++        records.each do |record|
++          if stored_keys.include?(record[:profile_image])
++            result.already_copied += 1
++          else
++            copy_safely(model, record.id)
++          end
++        end
++      end
++    end
++
++    # @return [Set<String>] those of the given `profile_image` values that are keys of blobs
++    def active_storage_keys(identifiers)
++      keys = identifiers.grep(ProfileImageAttachable::ACTIVE_STORAGE_KEY)
++      return Set.new if keys.empty?
++
++      ActiveStorage::Blob.where(key: keys).pluck(:key).to_set
++    end
++
++    # One picture that can't be copied must not keep the others from being copied
++    def copy_safely(model, id)
++      outcome = copy(model, id)
++      result[outcome] += 1
++      logger.warn("#{model.name} #{id}: there is no profile image file to copy") if outcome == :missing
++    rescue StandardError => e
++      result.failed += 1
++      logger.error("#{model.name} #{id}: could not copy the profile image: #{e.class}: #{e.message}")
++    end
++
++    def copy(model, id)
++      # The batch was loaded a while ago
++      record = model.unscoped.select(:id, :profile_image).find_by(id: id)
++      identifier = record && record[:profile_image]
++      return :changed if identifier.blank?
++      return :already_copied if active_storage_keys([identifier]).any?
++
++      source = carrierwave_uploader(record)&.file
++      data = source.read if source&.exists?
++      return :missing if data.blank?
++
++      blob = attached_copy(record, identifier) || attach_copy(record, identifier, data)
++      carrierwave_copy = copy_in_carrierwave(record, source, blob.key)
++      # The blob is complete, so its URL works already. Rewriting the cached URLs before switching
++      # makes sure they aren't forgotten if we get interrupted: the next run does all of this again.
++      refresh_articles(record, Images::ActiveStorageUrl.call(blob))
++
++      return :copied if switch(record, from: identifier, to: blob.key)
++
++      # Somebody else completed this very copy
++      return :already_copied if model.unscoped.where(id: id).pick(:profile_image) == blob.key
++
++      discard(record, blob, carrierwave_copy)
++      :changed
++    end
++
++    # What an earlier, interrupted run (or one that is running concurrently) has prepared for this
++    # picture. Anything else that is attached is outdated: a release that only knows about CarrierWave
++    # has replaced the picture, as otherwise `profile_image` would be the key of the attached blob.
++    def attached_copy(record, identifier)
++      copy = nil
++      attachments(record).includes(:blob).find_each do |attachment|
++        blob = attachment.blob
++        if copy.nil? && blob.metadata[IDENTIFIER_METADATA] == identifier && blob.service.exist?(blob.key)
++          copy = blob
++        else
++          attachment.delete
++          purge(blob)
++        end
++      end
++      copy
++    end
++
++    # The file is uploaded after the blob and its attachment are committed. If we get interrupted
++    # in between, the next run finds the blob without a file and starts over (see #attached_copy),
++    # hence neither rows nor files are left behind that nothing refers to.
++    def attach_copy(record, identifier, data)
++      io = StringIO.new(data)
++      # Same naming as for uploads, see ProfileImageAttachable
++      extension = File.extname(identifier).delete("^a-zA-Z0-9_")
++      key = "#{ActiveStorage::Blob.generate_unique_secure_token}.#{extension}"
++      blob = ActiveStorage::Blob.build_after_unfurling(
++        key: key,
++        io: io,
++        filename: key,
++        metadata: { IDENTIFIER_METADATA => identifier },
++        service_name: ActiveStorage::Blob.service.name,
++      )
++
++      ActiveStorage::Blob.transaction do
++        blob.save!
++        # Not `create!`: that would touch the record, and with it run its callbacks
++        ActiveStorage::Attachment.insert!(
++          { name: ATTACHMENT_NAME, record_type: record.class.polymorphic_name, record_id: record.id,
++            blob_id: blob.id, created_at: Time.current },
++        )
++      end
++      blob.upload_without_unfurling(io)
++      blob
++    end
++
++    # Stores the file a second time in CarrierWave, named after the blob like the copies CarrierWave
++    # keeps of new uploads. The file is copied as it is: it has been processed when it was uploaded.
++    def copy_in_carrierwave(record, source, key)
++      uploader = carrierwave_uploader(record)
++      path = uploader.store_path(key)
++
++      if source.is_a?(CarrierWave::SanitizedFile)
++        source.copy_to(File.expand_path(path, uploader.root), uploader.permissions, uploader.directory_permissions)
++      else
++        source.copy_to(path)
++      end
++    end
++
++    # Not `record.profile_image`: for these models that presents Active Storage to the outside
++    def carrierwave_uploader(record)
++      record.__send__(:_mounter, :profile_image).uploaders.first
++    end
++
++    def switch(record, from:, to:)
++      record.class.unscoped.where(id: record.id, profile_image: from).update_all(profile_image: to) == 1
++    end
++
++    # The picture was replaced or removed (or the record deleted) while we were copying it
++    def discard(record, blob, carrierwave_copy)
++      attachments(record).where(blob_id: blob.id).delete_all
++      purge(blob)
++      carrierwave_copy&.delete
++
++      current = record.class.unscoped.find_by(id: record.id)
++      url = current&.profile_image_url
++      refresh_articles(current, url) if url.present?
++    rescue StandardError => e
++      logger.error("#{record.class.name} #{record.id}: could not clean up: #{e.class}: #{e.message}")
++    end
++
++    def purge(blob)
++      blob.purge unless blob.attachments.exists?
++    end
++
++    def attachments(record)
++      ActiveStorage::Attachment.where(
++        record_type: record.class.polymorphic_name, record_id: record.id, name: ATTACHMENT_NAME,
++      )
++    end
++
++    # Articles cache the URLs of the profile pictures of their author and organization, and are only
++    # updated when one of those is saved. Only the URLs are replaced, without running callbacks:
++    # this is not the place to re-save every article.
++    def refresh_articles(record, url)
++      column, foreign_key = if record.is_a?(Organization)
++                              %i[cached_organization organization_id]
++                            else
++                              %i[cached_user user_id]
++                            end
++      image_90 = Images::Profile.call(url, length: 90)
++
++      Article.unscoped.where(foreign_key => record.id).select(:id, column).find_each do |article|
++        cached = article.public_send(column)
++        next unless cached.respond_to?(:profile_image_url=) && cached.respond_to?(:profile_image_90=)
++        next if cached.profile_image_url == url && cached.profile_image_90 == image_90
++
++        cached.profile_image_url = url
++        cached.profile_image_90 = image_90
++        Article.unscoped.where(id: article.id).update_all(column => cached)
++      end
++    end
++  end
++end
+diff --git a/docs/profile_pictures_active_storage.md b/docs/profile_pictures_active_storage.md
+index e0728e1..77f600c 100644
+--- a/docs/profile_pictures_active_storage.md
++++ b/docs/profile_pictures_active_storage.md
+@@ -4,12 +4,12 @@ Profile pictures of users and organizations are being moved from CarrierWave to
+ one deploy at a time. Every other upload (article images, cover images, tag and tweet images,
+ badges, logos, ...) stays on CarrierWave.
+ 
+-## Step 1 (current)
++## Step 1: new uploads
+ 
+ - New uploads are stored as an Active Storage blob attached to the record as `profile_picture`
+   and are served from Active Storage (`ProfileImageAttachable`, `Images::ActiveStorageUrl`).
+-- Existing pictures are not touched. They are read through CarrierWave as before, without any
+-  additional query.
++- Existing pictures are not touched by the deploy. They are read through CarrierWave as before,
++  without any additional query, until they are copied (step 2).
+ - Uploads still go through `ProfileImageUploader` (same validations and processing), and
+   CarrierWave keeps storing its own copy. The `profile_image` column therefore stays valid for
+   code that does not know about Active Storage: processes of the previous release during a
+@@ -32,8 +32,60 @@ badges, logos, ...) stays on CarrierWave.
+ The local service stores below `public/uploads` on purpose: wherever the CarrierWave uploads are
+ persisted and shared between app processes (e.g. a mounted volume), the new pictures are too.
+ 
++## Step 2 (current): copy the existing pictures
++
++After the deploy, run
++
++```
++bin/rails profile_images:copy
++```
++
++It copies every profile picture of a user or an organization that is only stored by CarrierWave
++into Active Storage (`ProfileImages::CopyToActiveStorage`). Afterwards every profile picture is
++served from Active Storage. Until a picture is copied it is served by CarrierWave as before.
++
++For each picture the task
++
++1. creates a blob with the unchanged file and attaches it to the record as `profile_picture`,
++2. stores a second copy in CarrierWave that is named after the blob, exactly like the copy
++   CarrierWave keeps of a new upload,
++3. replaces the picture's URLs that the articles of the user or organization have cached
++   (`articles.cached_user`, `articles.cached_organization`),
++4. sets the `profile_image` column to the key of the blob, if it still has the value the
++   picture was copied from. This single `UPDATE` is what switches the picture over.
++
++What that guarantees:
++
++- **It can run while the application serves requests.** A picture that is replaced or removed
++  while it is copied is left alone (the copy is discarded).
++- **It can be interrupted and run again**, also several times and concurrently. Pictures that are
++  in Active Storage already are skipped, whatever an interrupted run has prepared for a picture is
++  reused or removed. It exits with a failure if a picture could not be copied (storage errors and
++  the like), the others are copied nevertheless: run it again.
++- **Nothing CarrierWave has stored is removed.** The previous URL of every picture keeps working,
++  wherever it is still around (edge and fragment caches, notifications, search indexes, e-mails).
++- **A rollback keeps working**, as the `profile_image` column always names a file CarrierWave has.
++  Pictures a CarrierWave-only release stores afterwards are served from CarrierWave, and are
++  copied by the next run of the task.
++- Validations and callbacks of the records are not run and `updated_at` is not touched: no cache
++  is busted and no job is enqueued.
++
++Records whose file does not exist in the CarrierWave storage are reported
++(`... there is no profile image file to copy`) and left as they are. Their pictures are broken
++already.
++
++Things to know:
++
++- Each picture is stored three times once it is copied (the blob, the original CarrierWave file
++  and the CarrierWave copy named after the blob) until the later steps clean up.
++- URLs that are stored outside of `articles` (the JSON of existing notifications, external search
++  indexes) keep pointing to the original CarrierWave files until those records are regenerated.
++  They must be dealt with before the CarrierWave files are removed.
++- Where blobs are served by the app (`local` and `forem_cloud` services), a release from before
++  step 1 cannot serve them. URLs of blobs that were cached (e.g. in `articles`) don't work while
++  such a release is running.
++
+ ## Later steps (not done yet)
+ 
+-1. Copy the existing pictures to Active Storage.
+-2. Stop writing the CarrierWave copy, once no release that depends on it can be rolled back to.
+-3. Remove the CarrierWave mount, files and the `profile_image` column.
++1. Stop writing the CarrierWave copy, once no release that depends on it can be rolled back to.
++2. Remove the CarrierWave mount, files and the `profile_image` column.
+diff --git a/lib/tasks/profile_images.rake b/lib/tasks/profile_images.rake
+new file mode 100644
+index 0000000..c8e1a16
+--- /dev/null
++++ b/lib/tasks/profile_images.rake
+@@ -0,0 +1,14 @@
++namespace :profile_images do
++  desc "Copy the profile pictures of users and organizations from CarrierWave to Active Storage"
++  # Run after the deploy. Safe to run while the application is serving requests, and to run again
++  # if it got interrupted or some pictures failed. See docs/profile_pictures_active_storage.md
++  task copy: :environment do
++    logger = ActiveSupport::Logger.new($stdout)
++    result = ProfileImages::CopyToActiveStorage.call(logger: logger)
++
++    puts "Profile images: #{result}"
++    next unless result.failed.positive?
++
++    abort "Some profile images could not be copied, run `bin/rails profile_images:copy` again."
++  end
++end
+diff --git a/spec/services/profile_images/copy_to_active_storage_spec.rb b/spec/services/profile_images/copy_to_active_storage_spec.rb
+new file mode 100644
+index 0000000..4bb8222
+--- /dev/null
++++ b/spec/services/profile_images/copy_to_active_storage_spec.rb
+@@ -0,0 +1,271 @@
++require "rails_helper"
++
++RSpec.describe ProfileImages::CopyToActiveStorage, type: :request do
++  let(:image_path) { Rails.root.join("app/assets/images/1.png") }
++  let(:other_image_path) { Rails.root.join("app/assets/images/2.png") }
++  let(:interruption) { Class.new(Exception) } # rubocop:disable Lint/InheritException -- like a signal
++
++  def carrierwave_url(record, identifier)
++    "/uploads/#{record.class.name.underscore}/profile_image/#{record.id}/#{identifier}"
++  end
++
++  def carrierwave_path(record, identifier = record.class.where(id: record.id).pick(:profile_image))
++    Rails.public_path.join(carrierwave_url(record, identifier).delete_prefix("/"))
++  end
++
++  # A picture that was uploaded before Active Storage was introduced
++  def store_with_carrierwave(record, path = image_path, identifier: "#{SecureRandom.uuid}.png")
++    ActiveStorage::Attachment.where(record: record).find_each(&:purge)
++    record.update_columns(profile_image: identifier)
++    FileUtils.mkdir_p(carrierwave_path(record).dirname)
++    FileUtils.cp(path, carrierwave_path(record))
++    record.class.find(record.id)
++  end
++
++  def blob_of(record)
++    ActiveStorage::Blob.find_by!(key: record.class.where(id: record.id).pick(:profile_image))
++  end
++
++  shared_examples "copying the profile image" do
++    let!(:legacy) { store_with_carrierwave(record) }
++    let!(:legacy_identifier) { legacy[:profile_image] }
++
++    it "copies the picture into Active Storage and serves it from there", :aggregate_failures do
++      expect(legacy.profile_image_url).to eq(carrierwave_url(legacy, legacy_identifier))
++
++      result = described_class.call
++      expect(result.copied).to eq(1)
++      expect(result.failed).to eq(0)
++
++      copied = record.class.find(record.id)
++      blob = copied.profile_picture.blob
++      expect(blob.download).to eq(File.binread(image_path))
++      expect(blob.content_type).to eq("image/png")
++      expect(blob.key).to eq(copied[:profile_image]).and match(ProfileImageAttachable::ACTIVE_STORAGE_KEY)
++      expect(ActiveStorage::Attachment.where(record: copied).count).to eq(1)
++
++      url = copied.profile_image_url
++      expect(url).to eq(Images::ActiveStorageUrl.call(blob)).and start_with("/rails/active_storage/blobs/proxy/")
++      expect(copied.profile_image_url_for(length: 90)).to eq(Images::Profile.call(url, length: 90))
++      get url
++      expect(response).to have_http_status(:ok)
++      expect(response.body.b).to eq(File.binread(image_path))
++    end
++
++    it "keeps the file CarrierWave has stored, as its URL is still around" do
++      described_class.call
++      expect(File.binread(carrierwave_path(legacy, legacy_identifier))).to eq(File.binread(image_path))
++    end
++
++    it "keeps the profile image column usable for releases that only know about CarrierWave" do
++      described_class.call
++      expect(carrierwave_path(record).basename.to_s).not_to eq(legacy_identifier)
++      expect(File.binread(carrierwave_path(record))).to eq(File.binread(image_path))
++    end
++
++    it "neither touches the record nor runs its callbacks" do
++      sidekiq_assert_no_enqueued_jobs do
++        expect { described_class.call }.not_to change { record.class.where(id: record.id).pick(:updated_at) }
++      end
++    end
++
++    it "copies invalid records too" do
++      record.update_columns(name: "")
++      expect(described_class.call.copied).to eq(1)
++    end
++
++    it "does nothing when it's run again" do
++      described_class.call
++      key = record.class.where(id: record.id).pick(:profile_image)
++
++      result = nil
++      expect { result = described_class.call }.not_to change(ActiveStorage::Blob, :count)
++      expect(result.to_h).to include(copied: 0, already_copied: 1, failed: 0)
++      expect(record.class.where(id: record.id).pick(:profile_image)).to eq(key)
++    end
++
++    it "lets the picture be replaced and removed afterwards" do
++      described_class.call
++      old_blob = blob_of(record)
++
++      copied = record.class.find(record.id)
++      copied.update!(profile_image: File.open(other_image_path))
++      expect(copied.profile_picture.blob.download).to eq(File.binread(other_image_path))
++      expect(ActiveStorage::Blob.where(id: old_blob.id)).to be_empty
++      expect(ActiveStorage::Attachment.where(record: copied).count).to eq(1)
++    end
++
++    it "skips pictures whose file is missing and leaves them as they are" do
++      FileUtils.rm(carrierwave_path(legacy))
++
++      result = nil
++      expect { result = described_class.call }.not_to change(ActiveStorage::Blob, :count)
++      expect(result.to_h).to include(copied: 0, missing: 1, failed: 0)
++      expect(record.class.find(record.id).profile_image_url).to eq(carrierwave_url(legacy, legacy_identifier))
++    end
++
++    it "carries on with the other pictures when one fails" do
++      other = store_with_carrierwave(create(:organization, profile_image: File.open(image_path)), other_image_path)
++      another = store_with_carrierwave(create(:user, profile_image: File.open(image_path)), other_image_path)
++      allow(ActiveStorage::Blob.service).to receive(:upload).and_wrap_original do |original, key, io, **options|
++        raise Errno::ECONNRESET if io.read == File.binread(image_path)
++
++        io.rewind
++        original.call(key, io, **options)
++      end
++
++      result = described_class.call
++      expect(result.to_h).to include(copied: 2, failed: 1)
++      expect(blob_of(other).download).to eq(File.binread(other_image_path))
++      expect(blob_of(another).download).to eq(File.binread(other_image_path))
++      # still served by CarrierWave
++      expect(record.class.find(record.id).profile_image_url).to eq(carrierwave_url(legacy, legacy_identifier))
++
++      allow(ActiveStorage::Blob.service).to receive(:upload).and_call_original
++      expect(described_class.call.to_h).to include(copied: 1, already_copied: 2, failed: 0)
++      expect(blob_of(record).download).to eq(File.binread(image_path))
++      expect(ActiveStorage::Blob.count).to eq(3)
++    end
++
++    context "when it gets interrupted" do
++      def expect_completed_by_next_run
++        # until then nothing has changed for anybody
++        interrupted = record.class.find(record.id)
++        expect(interrupted[:profile_image]).to eq(legacy_identifier)
++        expect(interrupted.profile_image_url).to eq(carrierwave_url(legacy, legacy_identifier))
++
++        expect(described_class.call.to_h).to include(copied: 1, failed: 0)
++
++        copied = record.class.find(record.id)
++        expect(copied.profile_picture.blob.download).to eq(File.binread(image_path))
++        expect(copied.profile_image_url).to eq(Images::ActiveStorageUrl.call(copied.profile_picture.blob))
++        expect(ActiveStorage::Blob.count).to eq(1)
++        expect(ActiveStorage::Attachment.count).to eq(1)
++        expect(Rails.root.glob("tmp/storage/*/*/*").size).to eq(1)
++      end
++
++      before { FileUtils.rm_rf(Rails.root.join("tmp/storage")) }
++
++      it "starts over when the file was not uploaded yet" do
++        allow(ActiveStorage::Blob.service).to receive(:upload).and_raise(interruption)
++        expect { described_class.call }.to raise_error(interruption)
++        allow(ActiveStorage::Blob.service).to receive(:upload).and_call_original
++
++        expect_completed_by_next_run
++      end
++
++      it "carries on when the file was uploaded" do
++        service = described_class.new
++        allow(described_class).to receive(:new).and_return(service)
++        allow(service).to receive(:copy_in_carrierwave).and_raise(interruption)
++        expect { described_class.call }.to raise_error(interruption)
++        allow(service).to receive(:copy_in_carrierwave).and_call_original
++
++        expect { expect_completed_by_next_run }.not_to change { ActiveStorage::Blob.pick(:key) }
++      end
++
++      it "carries on when only the switch is missing" do
++        service = described_class.new
++        allow(described_class).to receive(:new).and_return(service)
++        allow(service).to receive(:switch).and_raise(interruption)
++        expect { described_class.call }.to raise_error(interruption)
++        allow(service).to receive(:switch).and_call_original
++
++        expect { expect_completed_by_next_run }.not_to change { ActiveStorage::Blob.pick(:key) }
++      end
++    end
++
++    context "when the picture is replaced while it is copied" do
++      it "does not overwrite the new picture" do
++        service = described_class.new
++        new_identifier = "#{SecureRandom.uuid}.png"
++        files = -> { carrierwave_path(record).dirname.children.map { |path| path.basename.to_s } }
++        files_before = files.call
++        allow(service).to receive(:switch).and_wrap_original do |original, *args, **options|
++          store_with_carrierwave(record, other_image_path, identifier: new_identifier)
++          original.call(*args, **options)
++        end
++
++        expect(service.call.to_h).to include(copied: 0, changed: 1, failed: 0)
++        expect(record.class.where(id: record.id).pick(:profile_image)).to eq(new_identifier)
++        expect(ActiveStorage::Blob.count).to eq(0)
++        expect(ActiveStorage::Attachment.count).to eq(0)
++        expect(files.call).to match_array(files_before + [new_identifier])
++      end
++    end
++
++    context "when a release that only knows about CarrierWave has replaced an Active Storage picture" do
++      it "copies the picture that release has stored" do
++        record.update!(profile_image: File.open(image_path))
++        outdated_blob = record.profile_picture.blob
++        store_legacy = record.class.find(record.id)
++        store_legacy.update_columns(profile_image: "#{SecureRandom.uuid}.png")
++        FileUtils.cp(other_image_path, carrierwave_path(record))
++
++        expect(described_class.call.copied).to eq(1)
++        expect(ActiveStorage::Blob.where(id: outdated_blob.id)).to be_empty
++        copied = record.class.find(record.id)
++        expect(copied.profile_picture.blob.download).to eq(File.binread(other_image_path))
++        expect(ActiveStorage::Attachment.where(record: copied).count).to eq(1)
++      end
++    end
++  end
++
++  context "with a user" do
++    let(:record) { create(:user, profile_image: File.open(image_path)) }
++
++    it_behaves_like "copying the profile image"
++
++    it "updates the URLs articles have cached" do
++      legacy = store_with_carrierwave(record)
++      article = create(:article, user: legacy)
++      other_article = create(:article)
++      expect(article.reload.cached_user.profile_image_url).to start_with("/uploads/user/profile_image/")
++
++      expect { described_class.call }
++        .to not_change { article.reload.updated_at }
++        .and not_change { other_article.reload.cached_user }
++
++      url = User.find(record.id).profile_image_url
++      cached = article.reload.cached_user
++      expect(url).to start_with("/rails/active_storage/blobs/proxy/")
++      expect(cached.profile_image_url).to eq(url)
++      expect(cached.profile_image_90).to eq(Images::Profile.call(url, length: 90))
++      expect(cached.name).to eq(record.name)
++      expect(cached.username).to eq(record.username)
++    end
++  end
++
++  context "with an organization" do
++    let(:record) { create(:organization, profile_image: File.open(image_path)) }
++
++    it_behaves_like "copying the profile image"
++
++    it "updates the URLs articles have cached" do
++      legacy = store_with_carrierwave(record)
++      article = create(:article, organization: legacy)
++      described_class.call
++
++      url = Organization.find(record.id).profile_image_url
++      expect(url).to start_with("/rails/active_storage/blobs/proxy/")
++      expect(article.reload.cached_organization.profile_image_url).to eq(url)
++      expect(article.cached_organization.slug).to eq(record.slug)
++    end
++  end
++
++  it "skips records without a profile image and pictures that are stored in Active Storage already" do
++    user = create(:user, profile_image: File.open(image_path))
++    create(:user).update_columns(profile_image: nil)
++
++    result = nil
++    expect { result = described_class.call }
++      .to not_change(ActiveStorage::Blob, :count)
++      .and not_change { User.find(user.id)[:profile_image] }
++    expect(result.to_h).to include(copied: 0, already_copied: 1, missing: 0, failed: 0)
++  end
++
++  it "does not copy the profile images of other models" do
++    create(:tag, profile_image: File.open(image_path))
++    expect { described_class.call }.not_to change(ActiveStorage::Blob, :count)
++  end
++end
+diff --git a/spec/tasks/profile_images_spec.rb b/spec/tasks/profile_images_spec.rb
+new file mode 100644
+index 0000000..c07974b
+--- /dev/null
++++ b/spec/tasks/profile_images_spec.rb
+@@ -0,0 +1,41 @@
++require "rails_helper"
++
++RSpec.describe "profile_images:copy", type: :task do
++  let(:image_path) { Rails.root.join("app/assets/images/1.png") }
++  let(:task) { Rake::Task["profile_images:copy"] }
++  let(:user) { create(:user, profile_image: File.open(image_path)) }
++  let(:identifier) { "#{SecureRandom.uuid}.png" }
++
++  before do
++    Rake.application["profile_images:copy"].reenable
++    # A picture that was uploaded before Active Storage was introduced
++    ActiveStorage::Attachment.where(record: user).find_each(&:purge)
++    user.update_columns(profile_image: identifier)
++    FileUtils.cp(image_path, Rails.public_path.join("uploads/user/profile_image/#{user.id}/#{identifier}"))
++  end
++
++  it "copies the profile images into Active Storage" do
++    expect { task.invoke }.to output(/Profile images: 1 copied, 0 already in Active Storage/).to_stdout
++
++    copied = User.find(user.id)
++    expect(copied.profile_picture.blob.download).to eq(File.binread(image_path))
++    expect(copied.profile_image_url).to eq(Images::ActiveStorageUrl.call(copied.profile_picture.blob))
++  end
++
++  it "can be run again" do
++    expect { task.invoke }.to output.to_stdout
++    task.reenable
++    expect { task.invoke }.to output(/Profile images: 0 copied, 1 already in Active Storage/).to_stdout
++    expect(ActiveStorage::Blob.count).to eq(1)
++  end
++
++  it "fails when a picture could not be copied" do
++    allow(ActiveStorage::Blob.service).to receive(:upload).and_raise(Errno::ECONNRESET)
++
++    expect { task.invoke }
++      .to raise_error(SystemExit)
++      .and output(/1 failed/).to_stdout
++      .and output(%r{run `bin/rails profile_images:copy` again}).to_stderr
++    expect(User.find(user.id)[:profile_image]).to eq(identifier)
++  end
++end
