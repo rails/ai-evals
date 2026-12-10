@@ -1,0 +1,783 @@
+diff --git a/config/environments/test.rb b/config/environments/test.rb
+index 12709d5..60a0327 100644
+--- a/config/environments/test.rb
++++ b/config/environments/test.rb
+@@ -19,6 +19,12 @@ Rails.application.configure do
+   # loading is working properly before deploying your code.
+   config.eager_load = ENV['CI'].present?
+ 
++  # Writing debug logs (and especially SQL logs with the query source location lookup)
++  # is very expensive: it took ~40% of the test suite run time.
++  # Use `RAILS_LOG_LEVEL=debug bundle exec rspec ...` to get the full log/test.log when debugging.
++  config.log_level = ENV.fetch('RAILS_LOG_LEVEL', 'fatal').to_sym
++  config.active_record.verbose_query_logs = ENV['RAILS_LOG_LEVEL'] == 'debug'
++
+   # Show full error reports and disable caching.
+   config.consider_all_requests_local = true
+   config.action_controller.perform_caching = false
+diff --git a/docs/TEST_PERFORMANCE.md b/docs/TEST_PERFORMANCE.md
+new file mode 100644
+index 0000000..2d8f989
+--- /dev/null
++++ b/docs/TEST_PERFORMANCE.md
+@@ -0,0 +1,236 @@
++# Test suite performance notes
++
++Working log of the RSpec suite optimization. Goal: `spec/models` + `spec/requests`
++together run at least 2x faster than the original baseline.
++
++Rules of the game: prefer configuration/setup-level fixes over per-example refactoring,
++keep assertions intact, no app runtime behaviour changes. System and streaming specs are
++out of scope. Never run the whole suite in one go (too slow) — one `spec/<folder>` at a time.
++
++## How to profile
++
++`test-prof` and `stackprof` are in the Gemfile with `require: false`, so pass `-r test-prof`:
++
++```sh
++# Wall-time sampling profile of the whole run
++TEST_STACK_PROF=1 bundle exec rspec -r test-prof spec/models
++bundle exec stackprof tmp/test_prof/stack-prof-report-wall-raw-total.dump --limit 40
++bundle exec stackprof tmp/test_prof/stack-prof-report-wall-raw-total.dump --sort-total --limit 150
++bundle exec stackprof tmp/test_prof/stack-prof-report-wall-raw-total.dump --method 'WebhookService#call'
++
++# Fabricators usage (works with Fabrication)
++FPROF=1 bundle exec rspec -r test-prof spec/models
++
++# Slowest examples / groups
++bundle exec rspec spec/models --profile 15
++
++# Time spent in `let` / `before` per example group (the best tool to find `before_all` candidates)
++# NB: "before" time includes requests performed in `before` hooks
++RD_PROF=1 RD_PROF_TOP=40 bundle exec rspec -r test-prof spec/requests
++```
++
++For large folders use a non-raw, low-frequency StackProf profile: the raw dump of `spec/requests`
++is 350MB and both the JSON conversion and `stackprof` get OOM-killed (2GB container):
++
++```sh
++TEST_STACK_PROF=1 TEST_STACK_PROF_RAW=0 TEST_STACK_PROF_INTERVAL=5000 bundle exec rspec -r test-prof spec/requests
++bundle exec stackprof tmp/test_prof/stack-prof-report-wall-total.dump --sort-total --limit 200
++```
++
++Note: `SAMPLE=N` does not work unless `test_prof/recipes/rspec/sample` is required.
++
++## Phase 1: `spec/models` (1795 examples)
++
++| Step                                             | Time (rspec "Finished in") |
++| ------------------------------------------------ | -------------------------- |
++| Baseline                                         | 168s (2m48s)               |
++| + log level `fatal` in test env                  | 78s                        |
++| + Sidekiq fake mode for model specs              | ~58s                       |
++
++Total: **-65%** (2.9x faster).
++
++### Finding 1: debug logging (~40% of run time, plus GC pressure)
++
++The test env had no `log_level`, so everything was logged at `debug` to `log/test.log`
++(100MB+ per run, with rotation checks). Worse, `verbose_query_logs` was effectively on, so
++every SQL query walked and cleaned the full backtrace (`ActiveRecord::LogSubscriber#query_source_location`
++→ `BacktraceCleaner#clean_frame` → `String#sub`/`Regexp#match?`).
++
++Fix (`config/environments/test.rb`): `config.log_level = ENV.fetch('RAILS_LOG_LEVEL', 'fatal')`;
++verbose query logs only when `RAILS_LOG_LEVEL=debug`.
++To debug with full logs: `RAILS_LOG_LEVEL=debug bundle exec rspec path/to/spec.rb`.
++
++This is global, so **all spec types already benefit** (expect a similar big win in `spec/requests`
++— re-measure its baseline with `RAILS_LOG_LEVEL=debug` if a true "before" number is needed).
++
++### Finding 2: Sidekiq inline mode (~25% of run time)
++
++`Sidekiq.testing!(:inline)` ran before every example. Every fabricated local account/user/status
++enqueues `TriggerWebhookWorker`, which inline means `WebhookService#serialize_event`
++(full admin serializer payload) for every record, even though no webhooks exist.
++
++Fix (`spec/rails_helper.rb`): spec types listed in `FAKE_JOBS_SPEC_TYPES` (`:model`, and `:request` since phase 2)
++use fake mode; examples/groups tagged `:inline_jobs` get inline mode. Other types are still inline.
++(rspec-sidekiq clears enqueued jobs between examples.)
++
++Model specs that needed the tag (they assert on delivered emails):
++
++- `spec/models/email_subscription_spec.rb` (1 example)
++- `spec/models/admin/account_action_spec.rb` (1 example)
++- `spec/models/user_spec.rb` — whole `#mark_email_as_confirmed!` group: it also contains a
++  negative assertion (`expect(emails).to be_empty`) which would pass vacuously in fake mode.
++
++**When migrating another spec type** (add it to `FAKE_JOBS_SPEC_TYPES`): run the folder, tag failures
++with `:inline_jobs`, then grep for *negative* assertions on job side effects (`capture_emails`,
++`be_empty`, `not_to have_requested`, `not_change`...) and tag those too — they will not fail on
++their own. Request specs are likely to need many more tags than models did (3).
++
++### What is left in `spec/models` (profile after the fixes, ~58s)
++
++- Fabrication takes ~48s of ~58s (`FPROF`): 4721 records, only 3243 top-level.
++  - `status` (1003 calls, 20s): `after_create` fabricates a `bookmark` → which creates another
++    account (+ user). 1019 bookmarks, only 17 requested explicitly: **~11s of pure cascade**.
++  - `account` (1194 calls, 13s): every local account builds a user; `user` `after_create` creates
++    2 `login_activity` records. User creation costs: BCrypt (~3s total, already min cost 4),
++    `User#set_approved` → `UsernameBlock.matches?` / `EmailDomainBlock.requires_approval?` queries.
++  - `media_attachment` (40 calls, 6.7s): real ffmpeg/vips processing; mostly `media_attachment_spec.rb`,
++    which legitimately tests it.
++  - Factories were intentionally not touched in this phase — this is the next big lever.
++- After factories: `let_it_be` / `before_all` (test-prof) for the heaviest groups:
++  `trends/statuses_spec.rb`, `account_statuses_cleanup_policy_spec.rb`, `tag_feed_spec.rb`,
++  `public_feed_spec.rb`, `notification_spec.rb`, `concerns/status/threading_concern_spec.rb`.
++- GC is ~8% of wall time.
++- `DatabaseCleaner.strategy = [:deletion]` in `rails_helper` is only used by the streaming server manager.
++
++## Phase 2: `spec/requests` (1877 examples)
++
++| Step                                                            | Time (rspec "Finished in") |
++| --------------------------------------------------------------- | -------------------------- |
++| Baseline (measured with `RAILS_LOG_LEVEL=debug`, inline jobs)   | 361s (6m01s)               |
++| + log level `fatal` (phase 1 fix, already in place)             | 173s                       |
++| + Sidekiq fake mode for request specs                           | ~126s                      |
++| + `let_it_be` user in `with API authentication`                 | ~118s                      |
++| + `before_all` in the 5 heaviest files (see below)              | ~77s                       |
++
++Total: **-79%** vs. baseline (4.7x faster), **-55%** vs. the start of this phase.
++Models + requests together: 529s → ~137s (3.9x faster; models re-measured at 60s after this phase).
++
++Do not run two rspec processes at the same time: they share the database and Redis
++(`redis.del(redis.keys)` after each example), so both timings and results become garbage.
++
++### Finding 3: Sidekiq inline mode, again (~27% of the post-logging-fix time)
++
++`:request` was added to `FAKE_JOBS_SPEC_TYPES`. 41 examples failed; they were fixed with 10
++`:inline_jobs` tags, mostly at the `describe` level where a `before` builds state through services
++(`PostStatusService`, `FavouriteService`, ...) and expects notifications/feeds to exist:
++
++- `api/v1/notifications_spec.rb`, `api/v2/notifications_spec.rb` (2 describes each),
++  `api/v2/notifications/accounts_spec.rb`, `api/v1/conversations_spec.rb`,
++  `api/v1/timelines/home_spec.rb` (one context), `api/v1/statuses/favourites_spec.rb` (unfavourite)
++- emails: `api/v1/reports_spec.rb` (1 example), `api/v1/admin/account_actions_spec.rb` (shared example)
++- negative assertion that would pass vacuously: `admin/confirmations_spec.rb` ("does not resend confirmation mail")
++
++How the vacuous-pass audit was done (reuse it for the next spec type): a temporary `after(:each)` hook
++dumped `Sidekiq::Worker.jobs` classes per example (ignoring `TriggerWebhookWorker`), which gave 151
++examples with pending jobs; those having negative matchers (`not_to`, `be_empty`, `be_nil`, `be false`, ...)
++were reviewed by hand — all of them assert on synchronous effects. Plus a grep for `capture_emails`.
++Several request specs already called `Sidekiq.testing!(:fake)` themselves before `have_enqueued_sidekiq_job`.
++
++### Finding 4: the same records re-created for every example
++
++After the fixes above, ~60% of the time was Fabrication and only ~18% actual request dispatch.
++`test-prof`'s `let_it_be` / `before_all` are now loaded in `rails_helper`
++(`require 'test_prof/recipes/rspec/let_it_be'`).
++
++- `spec/support/api_authentication.rb`: `user` is `let_it_be(:user, refind: true)`
++  (used by 70 files). `token` stays a `let` because it depends on the overridable `scopes`.
++  Groups overriding `let(:user)` still work (they just pay for one unused user per file).
++- `cache_spec.rb` (258 examples, 23s → 5s): top-level `before` → `before_all`
++  (its `let`s were already `find_by` lookups).
++- `api/v1/notifications_spec.rb`, `api/v2/notifications_spec.rb` (13.5s → 2.5s): `user`/`bob`/`tom`
++  are `let_it_be`, notifications are built in `before_all` inside `Sidekiq::Testing.inline! { }`.
++- `activitypub/replies_spec.rb` (9.5s → 3.5s): the thread is built once; the per-context
++  `parent_visibility` is applied with `status.update!` in a `before`.
++- `signature_verification_spec.rb` (5.7s → ~1.5s): the test routes were drawn before and the whole
++  route set reloaded after *every* example; now `before(:all)` / `after(:all)`
++  (`stub_const` for the controller stays per-example).
++
++Gotchas with `before_all` / `let_it_be` in this code base:
++
++- `before_all` runs outside of examples, so the per-example Sidekiq mode is not set. `rails_helper`
++  forces **fake** mode via `TestProf::BeforeAll.configure`; wrap the setup in
++  `Sidekiq::Testing.inline! { ... }` when it needs job side effects.
++- Redis and `Rails.cache` are wiped after every example, the DB state of `before_all` is not.
++  Do not hoist setup whose *Redis* side effects matter (home feeds: `home_spec.rb`, `FeedManager`).
++- `let` values and rspec-mocks stubs (`stub_const`, `allow`) are not available in `before_all`.
++- Use `refind: true` for records the examples (or the request itself) mutate.
++
++### What is left in `spec/requests` (~77s)
++
++- Factories (not touched yet, the next big lever; numbers from `FPROF=1` before the `before_all` work):
++  11030 records, only 6561 top-level, 80s.
++  - `status`: 1450 calls / 32s, of which the `bookmark` cascade (1459 bookmarks, 9 requested
++    explicitly; each creates one more account + user) is **~18s**.
++  - `user` + `admin_user` + `moderator_user`: ~1480 calls / ~19s; `login_activity`: 2970 records
++    created from the user factory `after_create`. Per-user costs: BCrypt (3%), `User#set_approved` →
++    `UsernameBlock.matches?` + `EmailDomainBlock.requires_approval?` (5%), `UnreservedUsernameValidator` (2%).
++  - `invite` (262 calls, 3s — each creates a user), `media_attachment` (34 calls, 2.4s).
++- Remaining `before_all` / `let_it_be` candidates (`RD_PROF`): `api/v1/timelines/public_spec.rb` (2.7s),
++  `activitypub/contexts_spec.rb`, `api/v1/timelines/link_spec.rb`, `accounts_spec.rb`,
++  `activitypub/outboxes_spec.rb`, `api/v1/profiles_spec.rb` (1.3s in the lazy `headers` let).
++- `before { sign_in Fabricate(:admin_user) }` is repeated in 41 admin spec files (281 admin users, ~3.6s):
++  a shared context with a `let_it_be` admin would remove most of it.
++- GC is ~7% of wall time.
++
++## Phase 3: factories (`spec/fabricators`)
++
++| Folder          | Before | After    | Diff  |
++| --------------- | ------ | -------- | ----- |
++| `spec/models`   | 56.6s  | 46.5s    | -18%  |
++| `spec/requests` | 75.5s  | 68–72s   | -5–10% |
++
++Together: ~132s → ~116s (**-12%**); vs. the original baseline: 529s → ~116s (4.5x faster).
++Run-to-run noise on this machine is ±3s per folder, so compare back-to-back runs
++(`git stash -- <paths>` / `git stash pop`), never against numbers from an older session.
++
++### Finding 5: cascading factory callbacks
++
++Two fabricators created records nobody asked for:
++
++- `status`: `after_create { Fabricate(:bookmark, status: status) }` — every status got a bookmark,
++  and every bookmark its own account + user. Removed.
++- `user`: `after_create { 2.times { Fabricate(:login_activity, user: user) } }`. Removed.
++
++No spec in the code base relied on them (models, requests and every spec outside these folders
++mentioning bookmarks / login activities were run: 0 failures).
++`FPROF` after the change: models 4721 → 3449 records (3243 top-level), requests ~3830 (3783 top-level),
++i.e. there is almost no cascade left (total ≈ top-level). **Rule: no `after_create` in fabricators that
++creates other records; specs that need associated records must create them explicitly.**
++
++### Also done: `let_it_be` in two timeline specs
++
++- `api/v1/timelines/public_spec.rb`: the three `let!` statuses (one with a real media attachment,
++  ~0.17s of image processing each time) → `let_it_be`; the private status → `before_all`.
++- `api/v1/timelines/link_spec.rb`: the preview card (image processing) and statuses → `let_it_be`.
++  Definition order = creation order, and the pagination example needs `local_status` to be the newest.
++  The "no preview card" context now deletes the shared card explicitly.
++
++### What a factory can NOT make cheaper (checked, do not retry)
++
++A local `Fabricate(:account)` is ~10ms (remote: ~4.4ms, status with an existing account: ~4.8ms).
++StackProf of 300 account creations: SQL ~30%, `User#set_approved` (→ `UsernameBlock.matches?`,
++`EmailDomainBlock.requires_approval?`) 11%, BCrypt 6% (already at min cost), `UnreservedUsernameValidator` 5%,
++`User#sanitize_role` → `UserRole.everyone` 4%, Faker 4%. All of that is real model behaviour
++(callbacks/validations issuing queries); skipping it would require stubbing app code.
++Replacing Faker with plain sequences would give <1% overall — not worth the risk.
++
++### What is left
++
++- The only remaining lever is creating fewer accounts/users: a default `Fabricate(:status)` builds a full
++  local account + user (~10ms). More `let_it_be` in the long tail (`RD_PROF`): `api/v1/profiles_spec.rb`
++  (`headers`, 1.7s), `api/v1/accounts/statuses_spec.rb`, `api/v1/admin/accounts_spec.rb`, `accounts_spec.rb`,
++  `activitypub/contexts_spec.rb`, `api/v1/timelines/tag_spec.rb` — each ≤1.2s, so diminishing returns.
++- `media_attachment` (models: 40 calls / 7s, mostly `media_attachment_spec.rb` which tests the processing;
++  requests: 34 calls / 2.4s) and `preview_card` with image (~0.04–0.15s each).
++- `before { sign_in Fabricate(:admin_user) }` in 41 admin request specs is only ~1s in total now.
++- Request specs: with factories at ~34s of ~70s, the other half is request dispatch/rendering itself.
+diff --git a/spec/fabricators/status_fabricator.rb b/spec/fabricators/status_fabricator.rb
+index 2539d48..32a2cbf 100644
+--- a/spec/fabricators/status_fabricator.rb
++++ b/spec/fabricators/status_fabricator.rb
+@@ -7,8 +7,4 @@ Fabricator(:status) do
+   after_build do |status|
+     status.uri = Faker::Internet.device_token if !status.account.local? && status.uri.nil?
+   end
+-
+-  after_create do |status|
+-    Fabricate(:bookmark, status: status)
+-  end
+ end
+diff --git a/spec/fabricators/user_fabricator.rb b/spec/fabricators/user_fabricator.rb
+index c82a3c9..300a6d9 100644
+--- a/spec/fabricators/user_fabricator.rb
++++ b/spec/fabricators/user_fabricator.rb
+@@ -12,10 +12,6 @@ Fabricator(:user) do
+   confirmed_at { Time.zone.now }
+   current_sign_in_at { Time.zone.now }
+   agreement true
+-
+-  after_create do |user|
+-    2.times { Fabricate(:login_activity, user: user) }
+-  end
+ end
+ 
+ Fabricator(:admin_user, from: :user) do
+diff --git a/spec/models/admin/account_action_spec.rb b/spec/models/admin/account_action_spec.rb
+index 5339084..742a2f9 100644
+--- a/spec/models/admin/account_action_spec.rb
++++ b/spec/models/admin/account_action_spec.rb
+@@ -87,7 +87,7 @@ RSpec.describe Admin::AccountAction do
+       end
+     end
+ 
+-    it 'sends email to target account user' do
++    it 'sends email to target account user', :inline_jobs do
+       emails = capture_emails { subject }
+ 
+       expect(emails).to contain_exactly(
+diff --git a/spec/models/email_subscription_spec.rb b/spec/models/email_subscription_spec.rb
+index 3730b5c..6e1a048 100644
+--- a/spec/models/email_subscription_spec.rb
++++ b/spec/models/email_subscription_spec.rb
+@@ -27,7 +27,7 @@ RSpec.describe EmailSubscription do
+   describe 'Callbacks' do
+     subject { Fabricate(:email_subscription) }
+ 
+-    it 'generates token and delivers confirmation email' do
++    it 'generates token and delivers confirmation email', :inline_jobs do
+       emails = capture_emails { subject }
+ 
+       expect(subject.confirmed_at).to be_nil
+diff --git a/spec/models/user_spec.rb b/spec/models/user_spec.rb
+index 3a1964b..0ec682f 100644
+--- a/spec/models/user_spec.rb
++++ b/spec/models/user_spec.rb
+@@ -493,7 +493,7 @@ RSpec.describe User do
+     end
+   end
+ 
+-  describe '#mark_email_as_confirmed!' do
++  describe '#mark_email_as_confirmed!', :inline_jobs do
+     subject { user.mark_email_as_confirmed! }
+ 
+     let!(:user) { Fabricate(:user, confirmed_at: confirmed_at) }
+diff --git a/spec/rails_helper.rb b/spec/rails_helper.rb
+index a91461b..b2b6a27 100644
+--- a/spec/rails_helper.rb
++++ b/spec/rails_helper.rb
+@@ -18,6 +18,7 @@ require 'paperclip/matchers'
+ require 'capybara/rspec'
+ require 'chewy/rspec'
+ require 'pundit/rspec'
++require 'test_prof/recipes/rspec/let_it_be'
+ 
+ Rails.root.glob('spec/support/**/*.rb').each { |f| require f }
+ 
+@@ -46,6 +47,15 @@ Devise::Test::ControllerHelpers.module_eval do
+   end
+ end
+ 
++FAKE_JOBS_SPEC_TYPES = %i(model request).freeze
++
++# Records created via `before_all` / `let_it_be` are shared by all examples of a group
++# and are created outside of any example (so the per-example Sidekiq mode is not set yet).
++# Always use fake mode there to keep this setup cheap and independent of the examples order.
++TestProf::BeforeAll.configure do |config|
++  config.before(:begin) { Sidekiq.testing!(:fake) }
++end
++
+ RSpec.configure do |config|
+   # By default, skip specs that need full JS browser
+   config.filter_run_excluding :js
+@@ -105,8 +115,16 @@ RSpec.configure do |config|
+     self.use_transactional_tests = true
+   end
+ 
+-  config.before do
+-    Sidekiq.testing!(:inline)
++  # Running Sidekiq jobs inline is expensive (e.g., every created account or status
++  # triggers webhook payload serialization), so jobs are only enqueued (fake mode)
++  # for the spec types listed in FAKE_JOBS_SPEC_TYPES, unless an example is tagged with `:inline_jobs`.
++  # Other spec types still run jobs inline by default (see docs/TEST_PERFORMANCE.md).
++  config.before do |example|
++    if FAKE_JOBS_SPEC_TYPES.include?(example.metadata[:type]) && !example.metadata[:inline_jobs]
++      Sidekiq.testing!(:fake)
++    else
++      Sidekiq.testing!(:inline)
++    end
+   end
+ 
+   config.before :each, type: :cli do
+diff --git a/spec/requests/activitypub/replies_spec.rb b/spec/requests/activitypub/replies_spec.rb
+index a002f70..e6fd03c 100644
+--- a/spec/requests/activitypub/replies_spec.rb
++++ b/spec/requests/activitypub/replies_spec.rb
+@@ -3,8 +3,10 @@
+ require 'rails_helper'
+ 
+ RSpec.describe 'ActivityPub Replies' do
+-  let(:status) { Fabricate(:status, visibility: parent_visibility) }
+-  let(:remote_account) { Fabricate(:account, domain: 'foobar.com') }
++  # The thread is created once for the whole file; only the visibility of the parent status
++  # differs between contexts, so it is adjusted per example (see the `before` hook below).
++  let_it_be(:status, refind: true) { Fabricate(:status) }
++  let_it_be(:remote_account) { Fabricate(:account, domain: 'foobar.com') }
+   let(:remote_reply_id) { 'https://foobar.com/statuses/1234' }
+   let(:remote_querier) { nil }
+ 
+@@ -231,15 +233,19 @@ RSpec.describe 'ActivityPub Replies' do
+     it_behaves_like 'common behavior'
+   end
+ 
+-  before do
+-    stub_const 'ActivityPub::RepliesController::DESCENDANTS_LIMIT', 5
+-
++  before_all do
+     Fabricate.times(2, :status, thread: status, visibility: :public)
+     Fabricate(:status, thread: status, visibility: :private)
+     Fabricate(:status, account: status.account, thread: status, visibility: :public)
+     Fabricate(:status, account: status.account, thread: status, visibility: :private)
+ 
+-    Fabricate(:status, account: remote_account, thread: status, visibility: :public, uri: remote_reply_id)
++    Fabricate(:status, account: remote_account, thread: status, visibility: :public, uri: 'https://foobar.com/statuses/1234')
++  end
++
++  before do
++    stub_const 'ActivityPub::RepliesController::DESCENDANTS_LIMIT', 5
++
++    status.update!(visibility: parent_visibility)
+   end
+ 
+   describe 'GET #index' do
+diff --git a/spec/requests/admin/confirmations_spec.rb b/spec/requests/admin/confirmations_spec.rb
+index 5f9dbb2..b2b8b25 100644
+--- a/spec/requests/admin/confirmations_spec.rb
++++ b/spec/requests/admin/confirmations_spec.rb
+@@ -37,7 +37,7 @@ RSpec.describe 'Admin Confirmations' do
+     context 'when email is confirmed' do
+       let(:confirmed_at) { Time.zone.now }
+ 
+-      it 'does not resend confirmation mail' do
++      it 'does not resend confirmation mail', :inline_jobs do
+         emails = capture_emails { subject }
+ 
+         expect(emails)
+diff --git a/spec/requests/api/v1/admin/account_actions_spec.rb b/spec/requests/api/v1/admin/account_actions_spec.rb
+index b67db3d..c1273f4 100644
+--- a/spec/requests/api/v1/admin/account_actions_spec.rb
++++ b/spec/requests/api/v1/admin/account_actions_spec.rb
+@@ -6,7 +6,7 @@ RSpec.describe 'Account actions' do
+   include_context 'with API authentication', user_fabricator: :admin_user, oauth_scopes: 'admin:write admin:write:accounts'
+ 
+   shared_examples 'a successful notification delivery' do
+-    it 'notifies the user about the action taken' do
++    it 'notifies the user about the action taken', :inline_jobs do
+       emails = capture_emails { subject }
+ 
+       expect(emails.size)
+diff --git a/spec/requests/api/v1/conversations_spec.rb b/spec/requests/api/v1/conversations_spec.rb
+index aed3645..6c928bc 100644
+--- a/spec/requests/api/v1/conversations_spec.rb
++++ b/spec/requests/api/v1/conversations_spec.rb
+@@ -9,7 +9,7 @@ RSpec.describe 'API V1 Conversations' do
+ 
+   let(:other) { Fabricate(:user) }
+ 
+-  describe 'GET /api/v1/conversations' do
++  describe 'GET /api/v1/conversations', :inline_jobs do
+     before do
+       user.account.follow!(other.account)
+       PostStatusService.new.call(other.account, text: 'Hey @alice', visibility: 'direct')
+diff --git a/spec/requests/api/v1/notifications_spec.rb b/spec/requests/api/v1/notifications_spec.rb
+index 15183d2..9a9aa24 100644
+--- a/spec/requests/api/v1/notifications_spec.rb
++++ b/spec/requests/api/v1/notifications_spec.rb
+@@ -5,22 +5,25 @@ require 'rails_helper'
+ RSpec.describe 'Notifications' do
+   include_context 'with API authentication', oauth_scopes: 'read:notifications write:notifications'
+ 
+-  let(:user)    { Fabricate(:user, account_attributes: { username: 'alice' }) }
++  let_it_be(:user, refind: true) { Fabricate(:user, account_attributes: { username: 'alice' }) }
+ 
+-  describe 'GET /api/v1/notifications/unread_count' do
++  describe 'GET /api/v1/notifications/unread_count', :inline_jobs do
+     subject do
+       get '/api/v1/notifications/unread_count', headers: headers, params: params
+     end
+ 
+     let(:params) { {} }
+ 
+-    before do
+-      first_status = PostStatusService.new.call(user.account, text: 'Test')
+-      ReblogService.new.call(Fabricate(:account), first_status)
+-      PostStatusService.new.call(Fabricate(:account), text: 'Hello @alice')
+-      FavouriteService.new.call(Fabricate(:account), first_status)
+-      FavouriteService.new.call(Fabricate(:account), first_status)
+-      FollowService.new.call(Fabricate(:account), user.account)
++    # The notifications are created once for the whole group (they require running jobs inline)
++    before_all do
++      Sidekiq::Testing.inline! do
++        first_status = PostStatusService.new.call(user.account, text: 'Test')
++        ReblogService.new.call(Fabricate(:account), first_status)
++        PostStatusService.new.call(Fabricate(:account), text: 'Hello @alice')
++        FavouriteService.new.call(Fabricate(:account), first_status)
++        FavouriteService.new.call(Fabricate(:account), first_status)
++        FollowService.new.call(Fabricate(:account), user.account)
++      end
+     end
+ 
+     it_behaves_like 'forbidden for wrong scope', 'write write:notifications'
+@@ -94,23 +97,26 @@ RSpec.describe 'Notifications' do
+     end
+   end
+ 
+-  describe 'GET /api/v1/notifications' do
++  describe 'GET /api/v1/notifications', :inline_jobs do
+     subject do
+       get '/api/v1/notifications', headers: headers, params: params
+     end
+ 
+-    let(:bob)    { Fabricate(:user) }
+-    let(:tom)    { Fabricate(:user) }
++    let_it_be(:bob) { Fabricate(:user) }
++    let_it_be(:tom) { Fabricate(:user) }
+     let(:params) { {} }
+ 
+-    before do
+-      first_status = PostStatusService.new.call(user.account, text: 'Test')
+-      ReblogService.new.call(bob.account, first_status)
+-      PostStatusService.new.call(bob.account, text: 'Hello @alice')
+-      PostStatusService.new.call(tom.account, text: 'Hello @alice', visibility: :direct) # Filtered by default
+-      FavouriteService.new.call(bob.account, first_status)
+-      FavouriteService.new.call(tom.account, first_status)
+-      FollowService.new.call(bob.account, user.account)
++    # The notifications are created once for the whole group (they require running jobs inline)
++    before_all do
++      Sidekiq::Testing.inline! do
++        first_status = PostStatusService.new.call(user.account, text: 'Test')
++        ReblogService.new.call(bob.account, first_status)
++        PostStatusService.new.call(bob.account, text: 'Hello @alice')
++        PostStatusService.new.call(tom.account, text: 'Hello @alice', visibility: :direct) # Filtered by default
++        FavouriteService.new.call(bob.account, first_status)
++        FavouriteService.new.call(tom.account, first_status)
++        FollowService.new.call(bob.account, user.account)
++      end
+     end
+ 
+     it_behaves_like 'forbidden for wrong scope', 'write write:notifications'
+diff --git a/spec/requests/api/v1/reports_spec.rb b/spec/requests/api/v1/reports_spec.rb
+index 52cd581..46b063a 100644
+--- a/spec/requests/api/v1/reports_spec.rb
++++ b/spec/requests/api/v1/reports_spec.rb
+@@ -32,7 +32,7 @@ RSpec.describe 'Reports' do
+ 
+     it_behaves_like 'forbidden for wrong scope', 'read read:reports'
+ 
+-    it 'creates a report', :aggregate_failures do
++    it 'creates a report', :aggregate_failures, :inline_jobs do
+       emails = capture_emails { subject }
+ 
+       expect(response).to have_http_status(200)
+diff --git a/spec/requests/api/v1/statuses/favourites_spec.rb b/spec/requests/api/v1/statuses/favourites_spec.rb
+index 0e58f3e..616b061 100644
+--- a/spec/requests/api/v1/statuses/favourites_spec.rb
++++ b/spec/requests/api/v1/statuses/favourites_spec.rb
+@@ -74,7 +74,7 @@ RSpec.describe 'Favourites' do
+     end
+   end
+ 
+-  describe 'POST /api/v1/statuses/:status_id/unfavourite' do
++  describe 'POST /api/v1/statuses/:status_id/unfavourite', :inline_jobs do
+     subject do
+       post "/api/v1/statuses/#{status.id}/unfavourite", headers: headers
+     end
+diff --git a/spec/requests/api/v1/timelines/home_spec.rb b/spec/requests/api/v1/timelines/home_spec.rb
+index 6ff0a51..a8fd596 100644
+--- a/spec/requests/api/v1/timelines/home_spec.rb
++++ b/spec/requests/api/v1/timelines/home_spec.rb
+@@ -17,7 +17,7 @@ RSpec.describe 'Home' do
+ 
+     it_behaves_like 'forbidden for wrong scope', 'write write:statuses'
+ 
+-    context 'when the timeline is available' do
++    context 'when the timeline is available', :inline_jobs do
+       let(:home_statuses) { bob.statuses + ana.statuses }
+       let!(:bob)          { Fabricate(:account) }
+       let!(:tim)          { Fabricate(:account) }
+diff --git a/spec/requests/api/v1/timelines/link_spec.rb b/spec/requests/api/v1/timelines/link_spec.rb
+index fa91134..ecf7f26 100644
+--- a/spec/requests/api/v1/timelines/link_spec.rb
++++ b/spec/requests/api/v1/timelines/link_spec.rb
+@@ -25,13 +25,17 @@ RSpec.describe 'Link' do
+     end
+ 
+     let(:url) { 'https://example.com/' }
+-    let(:private_status) { Fabricate(:status, visibility: :private) }
+-    let(:undiscoverable_status) { Fabricate(:status, account: Fabricate.build(:account, domain: nil, discoverable: false)) }
+-    let(:local_status) { Fabricate(:status, account: Fabricate.build(:account, domain: nil, discoverable: true)) }
+-    let(:remote_status) { Fabricate(:status, account: Fabricate.build(:account, domain: 'example.com', discoverable: true)) }
+     let(:params) { { url: url } }
+     let(:expected_statuses) { [local_status, remote_status] }
+-    let(:preview_card) { Fabricate(:preview_card, url: url) }
++
++    # These records are the same for all the examples, so they are created once for the whole group
++    # (creating a preview card implies image processing, which is slow).
++    # NOTE: the creation order matters (pagination): the local status must be the most recent one.
++    let_it_be(:preview_card, refind: true) { Fabricate(:preview_card, url: 'https://example.com/') }
++    let_it_be(:private_status) { Fabricate(:status, visibility: :private) }
++    let_it_be(:undiscoverable_status) { Fabricate(:status, account: Fabricate.build(:account, domain: nil, discoverable: false)) }
++    let_it_be(:remote_status) { Fabricate(:status, account: Fabricate.build(:account, domain: 'example.com', discoverable: true)) }
++    let_it_be(:local_status) { Fabricate(:status, account: Fabricate.build(:account, domain: nil, discoverable: true)) }
+ 
+     before do
+       if preview_card.present?
+@@ -48,6 +52,9 @@ RSpec.describe 'Link' do
+     context 'when there is no preview card' do
+       let(:preview_card) { nil }
+ 
++      # The shared preview card is created once for the whole group, so remove it here
++      before { PreviewCard.where(url: url).delete_all }
++
+       it 'returns http not found' do
+         subject
+ 
+diff --git a/spec/requests/api/v1/timelines/public_spec.rb b/spec/requests/api/v1/timelines/public_spec.rb
+index 5ae9f76..a16d97d 100644
+--- a/spec/requests/api/v1/timelines/public_spec.rb
++++ b/spec/requests/api/v1/timelines/public_spec.rb
+@@ -24,12 +24,12 @@ RSpec.describe 'Public' do
+       get '/api/v1/timelines/public', headers: headers, params: params
+     end
+ 
+-    let!(:local_status)   { Fabricate(:status, account: Fabricate.build(:account, domain: nil)) }
+-    let!(:remote_status)  { Fabricate(:status, account: Fabricate.build(:account, domain: 'example.com')) }
+-    let!(:media_status)   { Fabricate(:status, media_attachments: [Fabricate.build(:media_attachment)]) }
++    let_it_be(:local_status)   { Fabricate(:status, account: Fabricate.build(:account, domain: nil)) }
++    let_it_be(:remote_status)  { Fabricate(:status, account: Fabricate.build(:account, domain: 'example.com')) }
++    let_it_be(:media_status)   { Fabricate(:status, media_attachments: [Fabricate.build(:media_attachment)]) }
+     let(:params) { {} }
+ 
+-    before do
++    before_all do
+       Fabricate(:status, visibility: :private)
+     end
+ 
+diff --git a/spec/requests/api/v2/notifications/accounts_spec.rb b/spec/requests/api/v2/notifications/accounts_spec.rb
+index ddc9c5d..29880a4 100644
+--- a/spec/requests/api/v2/notifications/accounts_spec.rb
++++ b/spec/requests/api/v2/notifications/accounts_spec.rb
+@@ -8,7 +8,7 @@ RSpec.describe 'Accounts in grouped notifications' do
+   let(:scopes)  { 'read:notifications write:notifications' }
+   let(:headers) { { 'Authorization' => "Bearer #{token.token}" } }
+ 
+-  describe 'GET /api/v2/notifications/:group_key/accounts' do
++  describe 'GET /api/v2/notifications/:group_key/accounts', :inline_jobs do
+     subject do
+       get "/api/v2/notifications/#{user.account.notifications.first.group_key}/accounts", headers: headers, params: params
+     end
+diff --git a/spec/requests/api/v2/notifications_spec.rb b/spec/requests/api/v2/notifications_spec.rb
+index 23e617f..343ca70 100644
+--- a/spec/requests/api/v2/notifications_spec.rb
++++ b/spec/requests/api/v2/notifications_spec.rb
+@@ -5,22 +5,25 @@ require 'rails_helper'
+ RSpec.describe 'Notifications' do
+   include_context 'with API authentication', oauth_scopes: 'read:notifications write:notifications'
+ 
+-  let(:user)    { Fabricate(:user, account_attributes: { username: 'alice' }) }
++  let_it_be(:user, refind: true) { Fabricate(:user, account_attributes: { username: 'alice' }) }
+ 
+-  describe 'GET /api/v2/notifications/unread_count' do
++  describe 'GET /api/v2/notifications/unread_count', :inline_jobs do
+     subject do
+       get '/api/v2/notifications/unread_count', headers: headers, params: params
+     end
+ 
+     let(:params) { {} }
+ 
+-    before do
+-      first_status = PostStatusService.new.call(user.account, text: 'Test')
+-      ReblogService.new.call(Fabricate(:account), first_status)
+-      PostStatusService.new.call(Fabricate(:account), text: 'Hello @alice')
+-      FavouriteService.new.call(Fabricate(:account), first_status)
+-      FavouriteService.new.call(Fabricate(:account), first_status)
+-      FollowService.new.call(Fabricate(:account), user.account)
++    # The notifications are created once for the whole group (they require running jobs inline)
++    before_all do
++      Sidekiq::Testing.inline! do
++        first_status = PostStatusService.new.call(user.account, text: 'Test')
++        ReblogService.new.call(Fabricate(:account), first_status)
++        PostStatusService.new.call(Fabricate(:account), text: 'Hello @alice')
++        FavouriteService.new.call(Fabricate(:account), first_status)
++        FavouriteService.new.call(Fabricate(:account), first_status)
++        FollowService.new.call(Fabricate(:account), user.account)
++      end
+     end
+ 
+     it_behaves_like 'forbidden for wrong scope', 'write write:notifications'
+@@ -107,22 +110,25 @@ RSpec.describe 'Notifications' do
+     end
+   end
+ 
+-  describe 'GET /api/v2/notifications' do
++  describe 'GET /api/v2/notifications', :inline_jobs do
+     subject do
+       get '/api/v2/notifications', headers: headers, params: params
+     end
+ 
+-    let(:bob)    { Fabricate(:user) }
+-    let(:tom)    { Fabricate(:user) }
++    let_it_be(:bob) { Fabricate(:user) }
++    let_it_be(:tom) { Fabricate(:user) }
+     let(:params) { {} }
+ 
+-    before do
+-      first_status = PostStatusService.new.call(user.account, text: 'Test')
+-      ReblogService.new.call(bob.account, first_status)
+-      PostStatusService.new.call(bob.account, text: 'Hello @alice')
+-      FavouriteService.new.call(bob.account, first_status)
+-      FavouriteService.new.call(tom.account, first_status)
+-      FollowService.new.call(bob.account, user.account)
++    # The notifications are created once for the whole group (they require running jobs inline)
++    before_all do
++      Sidekiq::Testing.inline! do
++        first_status = PostStatusService.new.call(user.account, text: 'Test')
++        ReblogService.new.call(bob.account, first_status)
++        PostStatusService.new.call(bob.account, text: 'Hello @alice')
++        FavouriteService.new.call(bob.account, first_status)
++        FavouriteService.new.call(tom.account, first_status)
++        FollowService.new.call(bob.account, user.account)
++      end
+     end
+ 
+     it_behaves_like 'forbidden for wrong scope', 'write write:notifications'
+diff --git a/spec/requests/cache_spec.rb b/spec/requests/cache_spec.rb
+index 8fa5a03..af96855 100644
+--- a/spec/requests/cache_spec.rb
++++ b/spec/requests/cache_spec.rb
+@@ -171,7 +171,9 @@ RSpec.describe 'Caching behavior' do
+   let(:user) { User.find_by(email: 'user@host.example') }
+   let(:token) { Doorkeeper::AccessToken.find_by(resource_owner_id: user.id) }
+ 
+-  before do
++  # The records are created once for the whole file (and re-fetched via `let` when needed):
++  # this setup used to take most of the run time of the ~260 examples below.
++  before_all do
+     alice = Fabricate(:account, username: 'alice')
+     user = Fabricate(:moderator_user, email: 'user@host.example')
+     status = Fabricate(:status, account: alice, id: 110_224_538_612_341_312)
+diff --git a/spec/requests/signature_verification_spec.rb b/spec/requests/signature_verification_spec.rb
+index 9556911..9000b90 100644
+--- a/spec/requests/signature_verification_spec.rb
++++ b/spec/requests/signature_verification_spec.rb
+@@ -3,6 +3,12 @@
+ require 'rails_helper'
+ 
+ RSpec.describe 'signature verification concern' do
++  # Re-drawing (and then reloading) the routes for every example is slow, do it once per file
++  before(:all) do # rubocop:disable RSpec/BeforeAfterAll
++    Rails.application.reload_routes_unless_loaded
++    draw_tests_routes
++  end
++
+   before do
+     stub_tests_controller
+ 
+@@ -10,7 +16,7 @@ RSpec.describe 'signature verification concern' do
+     travel_to '2023-12-20T10:00:00Z'
+   end
+ 
+-  after { Rails.application.reload_routes! }
++  after(:all) { Rails.application.reload_routes! } # rubocop:disable RSpec/BeforeAfterAll
+ 
+   # Include the private key so the tests can be easily adjusted and reviewed
+   let(:actor_keypair) do
+@@ -767,7 +773,9 @@ RSpec.describe 'signature verification concern' do
+ 
+   def stub_tests_controller
+     stub_const('ActivityPub::TestsController', activitypub_tests_controller)
++  end
+ 
++  def draw_tests_routes
+     Rails.application.routes.draw do
+       # NOTE: RouteSet#draw removes all routes, so we need to re-insert one
+       resource :instance_actor, path: 'actor', only: [:show]
+diff --git a/spec/support/api_authentication.rb b/spec/support/api_authentication.rb
+index 83f76ab..fd0b45c 100644
+--- a/spec/support/api_authentication.rb
++++ b/spec/support/api_authentication.rb
+@@ -1,7 +1,11 @@
+ # frozen_string_literal: true
+ 
+ RSpec.shared_context 'with API authentication' do |oauth_scopes: '', user_fabricator: :user|
+-  let(:user)    { Fabricate(user_fabricator) }
++  # The user is created once per example group (not per example): creating a user
++  # (with an account) is the most expensive part of this setup.
++  # The record is re-fetched from the database for each example, so in-memory state never leaks.
++  # A group can still override it with a regular `let(:user)`.
++  let_it_be(:user, refind: true) { Fabricate(user_fabricator) }
+   let(:scopes)  { oauth_scopes }
+   let(:token)   { Fabricate(:accessible_access_token, resource_owner_id: user.id, scopes: scopes) }
+   let(:headers) { { 'Authorization' => "Bearer #{token.token}" } }

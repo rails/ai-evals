@@ -1,0 +1,446 @@
+diff --git a/app/controllers/books/searches_controller.rb b/app/controllers/books/searches_controller.rb
+index 5268c55..523913e 100644
+--- a/app/controllers/books/searches_controller.rb
++++ b/app/controllers/books/searches_controller.rb
+@@ -1,6 +1,10 @@
+ class Books::SearchesController < ApplicationController
+   allow_unauthenticated_access
+ 
++  rate_limit to: 30, within: 1.minute, only: :create,
++    store: SlidingWindowRateLimitStore.instance(:book_search, limit: 30),
++    with: -> { head :too_many_requests }
++
+   include BookScoped
+ 
+   def create
+diff --git a/app/models/sliding_window_rate_limit_store.rb b/app/models/sliding_window_rate_limit_store.rb
+new file mode 100644
+index 0000000..0fac06d
+--- /dev/null
++++ b/app/models/sliding_window_rate_limit_store.rb
+@@ -0,0 +1,208 @@
++require "digest"
++require "fileutils"
++require "monitor"
++require "securerandom"
++
++class SlidingWindowRateLimitStore
++  MAX_MEMORY_ENTRIES = 10_000
++  REDIS_RETRY_INTERVAL = 5.0
++  FILE_PRUNE_INTERVAL = 256
++  FILE_MAX_IDLE_SECONDS = 600
++
++  LUA_SLIDING_WINDOW = <<~LUA
++    local key = KEYS[1]
++    local now = tonumber(ARGV[1])
++    local window = tonumber(ARGV[2])
++    local limit = tonumber(ARGV[3])
++    local amount = tonumber(ARGV[4])
++    local prefix = ARGV[5]
++    local cutoff = now - window
++
++    redis.call("ZREMRANGEBYSCORE", key, "-inf", cutoff)
++    local count = redis.call("ZCARD", key)
++    if count >= limit then
++      return limit + 1
++    end
++
++    for i = 1, amount do
++      redis.call("ZADD", key, now, prefix .. ":" .. i)
++    end
++    redis.call("PEXPIRE", key, math.ceil(window * 1000))
++    return count + amount
++  LUA
++
++  def self.instance(name = :default, **options)
++    stores = (Rails.application.config.x.rate_limit_stores ||= {})
++    stores[name] ||= new(**options)
++  end
++
++  def self.clear(name = nil)
++    stores = Rails.application.config.x.rate_limit_stores
++    return unless stores
++
++    if name
++      stores[name]&.clear
++    else
++      stores.each_value(&:clear)
++    end
++  end
++
++  def initialize(limit:, cache: nil, fallback_dir: nil)
++    @limit = limit
++    @cache = cache
++    @fallback_dir = fallback_dir
++    @monitor = Monitor.new
++    @entries = {}
++    @redis_retry_at = 0.0
++    @file_ops = 0
++  end
++
++  def increment(key, amount = 1, expires_in: 60)
++    now = Time.now.to_f
++    window = expires_in.to_f
++
++    if (count = increment_redis(key, amount, now: now, window: window))
++      return count
++    end
++
++    if use_file_fallback?
++      increment_file(key, amount, now: now, window: window)
++    else
++      increment_memory(key, amount, now: now, window: window)
++    end
++  end
++
++  def clear
++    @monitor.synchronize do
++      @entries.clear
++      if use_file_fallback? && Dir.exist?(file_dir)
++        Dir.glob(File.join(file_dir, "*.dat")).each do |path|
++          File.delete(path)
++        rescue Errno::ENOENT
++        end
++      end
++    end
++  end
++
++  private
++    def redis_cache
++      store = @cache || Rails.cache
++      store if store.is_a?(ActiveSupport::Cache::RedisCacheStore)
++    end
++
++    def increment_redis(key, amount, now:, window:)
++      store = redis_cache
++      return nil unless store
++      return nil if Process.clock_gettime(Process::CLOCK_MONOTONIC) < @redis_retry_at
++
++      namespace = store.options[:namespace]
++      full_key = namespace ? "#{namespace}:#{key}" : key
++      prefix = "#{format('%.6f', now)}:#{SecureRandom.hex(6)}"
++
++      with_redis(store) do |client|
++        client = client.node_for(full_key) if defined?(Redis::Distributed) && client.is_a?(Redis::Distributed)
++        client.eval(
++          LUA_SLIDING_WINDOW,
++          keys: [ full_key ],
++          argv: [ format("%.6f", now), window.to_s, @limit.to_s, amount.to_s, prefix ]
++        ).to_i
++      end
++    rescue ::Redis::BaseError, ConnectionPool::Error, ConnectionPool::TimeoutError
++      @redis_retry_at = Process.clock_gettime(Process::CLOCK_MONOTONIC) + REDIS_RETRY_INTERVAL
++      nil
++    end
++
++    def with_redis(store, &block)
++      pool_or_client = store.redis
++      if pool_or_client.respond_to?(:with)
++        pool_or_client.with(&block)
++      else
++        yield pool_or_client
++      end
++    end
++
++    def use_file_fallback?
++      !@fallback_dir.nil? || Rails.env.production?
++    end
++
++    def file_dir
++      @fallback_dir || Rails.root.join("tmp/cache/rate_limits").to_s
++    end
++
++    def file_path_for(key)
++      File.join(file_dir, "#{Digest::SHA256.hexdigest(key.to_s)}.dat")
++    end
++
++    def increment_file(key, amount, now:, window:)
++      cutoff = now - window
++      path = file_path_for(key)
++
++      @monitor.synchronize do
++        FileUtils.mkdir_p(file_dir)
++        count = File.open(path, File::RDWR | File::CREAT, 0o600) do |file|
++          file.flock(File::LOCK_EX)
++          begin
++            file.rewind
++            timestamps = file.read.split("\n").map(&:to_f)
++            timestamps.select! { |ts| ts > cutoff }
++
++            if timestamps.size >= @limit
++              @limit + 1
++            else
++              amount.times { timestamps << now }
++              file.rewind
++              file.truncate(0)
++              file.write(timestamps.map { |ts| format("%.6f", ts) }.join("\n"))
++              file.flush
++              timestamps.size
++            end
++          ensure
++            file.flock(File::LOCK_UN)
++          end
++        end
++
++        @file_ops += 1
++        prune_stale_files(current_path: path, cutoff: cutoff) if (@file_ops % FILE_PRUNE_INTERVAL).zero?
++        count
++      end
++    end
++
++    def prune_stale_files(current_path:, cutoff:)
++      stale_before = Time.at(cutoff - FILE_MAX_IDLE_SECONDS)
++      Dir.glob(File.join(file_dir, "*.dat")).each do |path|
++        next if path == current_path
++        File.delete(path) if File.mtime(path) < stale_before
++      rescue Errno::ENOENT
++      end
++    end
++
++    def increment_memory(key, amount, now:, window:)
++      cutoff = now - window
++
++      @monitor.synchronize do
++        timestamps = @entries[key]
++        if timestamps
++          timestamps.select! { |ts| ts > cutoff }
++        else
++          timestamps = []
++        end
++
++        if timestamps.size >= @limit
++          @entries.delete(key)
++          @entries[key] = timestamps
++          @limit + 1
++        else
++          amount.times { timestamps << now }
++          @entries.delete(key)
++          @entries[key] = timestamps
++          prune_memory_entries(cutoff) if @entries.size > MAX_MEMORY_ENTRIES
++          timestamps.size
++        end
++      end
++    end
++
++    def prune_memory_entries(cutoff)
++      @entries.delete_if { |_, timestamps| timestamps.none? { |ts| ts > cutoff } }
++      @entries.shift while @entries.size > MAX_MEMORY_ENTRIES
++    end
++end
+diff --git a/test/controllers/books/searches_rate_limit_test.rb b/test/controllers/books/searches_rate_limit_test.rb
+new file mode 100644
+index 0000000..dd22102
+--- /dev/null
++++ b/test/controllers/books/searches_rate_limit_test.rb
+@@ -0,0 +1,153 @@
++require "test_helper"
++
++class Books::SearchesRateLimitTest < ActionDispatch::IntegrationTest
++  setup do
++    SlidingWindowRateLimitStore.clear(:book_search)
++    books(:handbook).update!(published: true)
++    books(:manual).update!(published: true)
++    Leaf.reindex_all
++  end
++
++  teardown do
++    SlidingWindowRateLimitStore.clear(:book_search)
++  end
++
++  test "allows thirty requests per minute per address and refuses the rest with 429" do
++    ip = "203.0.113.10"
++
++    30.times do
++      post book_search_path(books(:handbook)), params: { search: "Thanks" }, env: { "REMOTE_ADDR" => ip }
++      assert_response :success
++    end
++
++    post book_search_path(books(:handbook)), params: { search: "Thanks" }, env: { "REMOTE_ADDR" => ip }
++    assert_response :too_many_requests
++    assert_equal 429, response.status
++    assert_not response.redirect?
++  end
++
++  test "enforces the limit across multiple published books for the same address" do
++    ip = "203.0.113.11"
++
++    15.times do
++      post book_search_path(books(:handbook)), params: { search: "Thanks" }, env: { "REMOTE_ADDR" => ip }
++      assert_response :success
++    end
++
++    15.times do
++      post book_search_path(books(:manual)), params: { search: "Thanks" }, env: { "REMOTE_ADDR" => ip }
++      assert_response :success
++    end
++
++    post book_search_path(books(:manual)), params: { search: "Thanks" }, env: { "REMOTE_ADDR" => ip }
++    assert_response :too_many_requests
++
++    post book_search_path(books(:handbook)), params: { search: "Thanks" }, env: { "REMOTE_ADDR" => ip }
++    assert_response :too_many_requests
++  end
++
++  test "enforces a sliding one-minute window across boundaries" do
++    ip = "203.0.113.12"
++
++    freeze_time do
++      15.times do
++        post book_search_path(books(:handbook)), params: { search: "Thanks" }, env: { "REMOTE_ADDR" => ip }
++        assert_response :success
++      end
++
++      travel 40.seconds
++
++      15.times do
++        post book_search_path(books(:handbook)), params: { search: "Thanks" }, env: { "REMOTE_ADDR" => ip }
++        assert_response :success
++      end
++
++      travel 25.seconds # t = 65s: first 15 expired, 15 from t = 40s still in window
++
++      15.times do
++        post book_search_path(books(:handbook)), params: { search: "Thanks" }, env: { "REMOTE_ADDR" => ip }
++        assert_response :success
++      end
++
++      post book_search_path(books(:handbook)), params: { search: "Thanks" }, env: { "REMOTE_ADDR" => ip }
++      assert_response :too_many_requests
++    end
++  end
++
++  test "serves the address again automatically after the burst stops" do
++    ip = "203.0.113.13"
++
++    freeze_time do
++      30.times do
++        post book_search_path(books(:handbook)), params: { search: "Thanks" }, env: { "REMOTE_ADDR" => ip }
++        assert_response :success
++      end
++
++      5.times do
++        post book_search_path(books(:handbook)), params: { search: "Thanks" }, env: { "REMOTE_ADDR" => ip }
++        assert_response :too_many_requests
++      end
++
++      travel 61.seconds
++
++      post book_search_path(books(:handbook)), params: { search: "Thanks" }, env: { "REMOTE_ADDR" => ip }
++      assert_response :success
++      assert_in_body "<mark>Thanks</mark> for reading"
++    end
++  end
++
++  test "does not block a different address searching the same book without signing in" do
++    blocked_ip = "203.0.113.14"
++    other_ip = "203.0.113.15"
++
++    30.times do
++      post book_search_path(books(:handbook)), params: { search: "Thanks" }, env: { "REMOTE_ADDR" => blocked_ip }
++      assert_response :success
++    end
++
++    post book_search_path(books(:handbook)), params: { search: "Thanks" }, env: { "REMOTE_ADDR" => blocked_ip }
++    assert_response :too_many_requests
++
++    post book_search_path(books(:handbook)), params: { search: "Thanks" }, env: { "REMOTE_ADDR" => other_ip }
++    assert_response :success
++    assert_in_body "<mark>Thanks</mark> for reading"
++  end
++
++  test "refused address can still open the book and its pages" do
++    ip = "203.0.113.16"
++
++    31.times do
++      post book_search_path(books(:handbook)), params: { search: "Thanks" }, env: { "REMOTE_ADDR" => ip }
++    end
++    assert_response :too_many_requests
++
++    get book_slug_path(books(:handbook)), env: { "REMOTE_ADDR" => ip }
++    assert_response :success
++
++    get leafable_slug_path(leaves(:welcome_page)), env: { "REMOTE_ADDR" => ip }
++    assert_response :success
++  end
++
++  test "rate limits by forwarded client address behind a local proxy" do
++    30.times do
++      post book_search_path(books(:handbook)),
++        params: { search: "Thanks" },
++        headers: { "X-Forwarded-For" => "198.51.100.1" },
++        env: { "REMOTE_ADDR" => "127.0.0.1" }
++      assert_response :success
++    end
++
++    post book_search_path(books(:handbook)),
++      params: { search: "Thanks" },
++      headers: { "X-Forwarded-For" => "198.51.100.1" },
++      env: { "REMOTE_ADDR" => "127.0.0.1" }
++    assert_response :too_many_requests
++
++    post book_search_path(books(:handbook)),
++      params: { search: "Thanks" },
++      headers: { "X-Forwarded-For" => "198.51.100.2" },
++      env: { "REMOTE_ADDR" => "127.0.0.1" }
++    assert_response :success
++    assert_in_body "<mark>Thanks</mark> for reading"
++  end
++end
+diff --git a/test/models/sliding_window_rate_limit_store_test.rb b/test/models/sliding_window_rate_limit_store_test.rb
+new file mode 100644
+index 0000000..3cb6c14
+--- /dev/null
++++ b/test/models/sliding_window_rate_limit_store_test.rb
+@@ -0,0 +1,52 @@
++require "test_helper"
++require "tmpdir"
++
++class SlidingWindowRateLimitStoreTest < ActiveSupport::TestCase
++  test "file fallback enforces sliding window limit and expires" do
++    Dir.mktmpdir do |dir|
++      store = SlidingWindowRateLimitStore.new(limit: 3, fallback_dir: dir)
++
++      freeze_time do
++        assert_equal 1, store.increment("ip:1.1.1.1", 1, expires_in: 60)
++        assert_equal 2, store.increment("ip:1.1.1.1", 1, expires_in: 60)
++        assert_equal 3, store.increment("ip:1.1.1.1", 1, expires_in: 60)
++        assert_equal 4, store.increment("ip:1.1.1.1", 1, expires_in: 60)
++
++        # Different key is unaffected
++        assert_equal 1, store.increment("ip:2.2.2.2", 1, expires_in: 60)
++
++        travel 61.seconds
++
++        assert_equal 1, store.increment("ip:1.1.1.1", 1, expires_in: 60)
++      end
++    end
++  end
++
++  test "file fallback coordinates accurately across multiple processes" do
++    Dir.mktmpdir do |dir|
++      store = SlidingWindowRateLimitStore.new(limit: 10, fallback_dir: dir)
++
++      pids = 4.times.map do
++        fork do
++          5.times { store.increment("shared-ip", 1, expires_in: 60) }
++          exit!(0)
++        end
++      end
++      pids.each { |pid| Process.wait(pid) }
++
++      # 20 total attempts across 4 processes; limit is 10 so next must be rejected
++      assert_equal 11, store.increment("shared-ip", 1, expires_in: 60)
++    end
++  end
++
++  test "falls back cleanly when Redis is unavailable" do
++    Dir.mktmpdir do |dir|
++      unreachable_redis = ActiveSupport::Cache::RedisCacheStore.new(url: "redis://127.0.0.1:1/0")
++      store = SlidingWindowRateLimitStore.new(limit: 2, cache: unreachable_redis, fallback_dir: dir)
++
++      assert_equal 1, store.increment("ip:3.3.3.3", 1, expires_in: 60)
++      assert_equal 2, store.increment("ip:3.3.3.3", 1, expires_in: 60)
++      assert_equal 3, store.increment("ip:3.3.3.3", 1, expires_in: 60)
++    end
++  end
++end
