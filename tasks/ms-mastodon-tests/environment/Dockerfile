@@ -46,7 +46,7 @@ WORKDIR /app
 # miniswen-installed agent's jail runs `ip link set lo up` before the agent starts.
 RUN apt-get update -qq && \
     apt-get install --no-install-recommends -y \
-      git file shared-mime-info iproute2 \
+      git file shared-mime-info iproute2 curl \
       ffmpeg libvips42t64 libheif-plugin-aomdec libheif-plugin-libde265 \
       postgresql redis-server && \
     rm -rf /var/lib/apt/lists /var/cache/apt/archives
