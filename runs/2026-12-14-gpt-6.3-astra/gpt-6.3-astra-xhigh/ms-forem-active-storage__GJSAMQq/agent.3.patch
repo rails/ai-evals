@@ -1,0 +1,1244 @@
+diff --git a/Gemfile b/Gemfile
+index 8ffc613..92fa774 100644
+--- a/Gemfile
++++ b/Gemfile
+@@ -112,6 +112,7 @@ gem "sidekiq-cron", "~> 1.7" # Allows execution of scheduled cron jobs as specif
+ gem "sidekiq-unique-jobs", "~> 7.1.27" # Ensures that Sidekiq jobs are unique when enqueued
+ gem "slack-notifier", "~> 2.4" # A slim ruby wrapper for posting to slack webhooks
+ gem "sprockets-rails", "~> 3.4" # Sprockets Rails integration
++gem "ssrf_filter", "~> 1.5" # Filter remote profile image requests and redirects
+ gem "sterile", "~> 1.0" # Transliterate Unicode and Latin1 text to 7-bit ASCII for URLs
+ gem "stripe", "~> 5.55" # Ruby library for the Stripe API
+ gem "strong_migrations", "~> 2.5" # Catch unsafe migrations
+diff --git a/Gemfile.lock b/Gemfile.lock
+index 07744ac..335be1d 100644
+--- a/Gemfile.lock
++++ b/Gemfile.lock
+@@ -1280,6 +1280,7 @@ DEPENDENCIES
+   solargraph (~> 0.45)
+   solargraph-rails (~> 0.3.1)
+   sprockets-rails (~> 3.4)
++  ssrf_filter (~> 1.5)
+   stackprof (~> 0.2)
+   sterile (~> 1.0)
+   stripe (~> 5.55)
+diff --git a/app/controllers/legacy_profile_images_controller.rb b/app/controllers/legacy_profile_images_controller.rb
+new file mode 100644
+index 0000000..cb91dd7
+--- /dev/null
++++ b/app/controllers/legacy_profile_images_controller.rb
+@@ -0,0 +1,12 @@
++# Keep the public paths embedded before the copy working after the upload
++# directory is gone. Only resolve an exact match on a public profile picture.
++class LegacyProfileImagesController < ActiveStorage::Blobs::ProxyController
++  private
++
++  def set_blob
++    model = params[:owner_type] == "user" ? User : Organization
++    owner = model.select(:id).find_by(id: params[:id], profile_image: params[:filename])
++    @blob = owner&.avatar_blob
++    head :not_found unless @blob
++  end
++end
+diff --git a/app/models/concerns/profile_imageable.rb b/app/models/concerns/profile_imageable.rb
+index d56a4d1..3acaf41 100644
+--- a/app/models/concerns/profile_imageable.rb
++++ b/app/models/concerns/profile_imageable.rb
+@@ -6,26 +6,23 @@ module ProfileImageable
+   # Keep the uploader's string and { url: ... } JSON representations for
+   # consumers that use profile_image directly, including organization search.
+   Image = Struct.new(:url) do
+-    delegate :to_s, to: :url
++    delegate :to_s, :blank?, to: :url
+   end
+ 
+   included do
+     validate :validate_profile_image_upload
+     before_save :save_profile_image
+-    after_destroy_commit :remove_legacy_profile_image
+   end
+ 
+   attr_reader :remote_profile_image_url
+ 
+   def profile_image
+-    return Image.new(profile_image_url) if @pending_profile_image || avatar.attached?
+-
+-    legacy_profile_image
++    Image.new(profile_image_url)
+   end
+ 
+   def profile_image_url
+     blob = avatar.blob
+-    return legacy_profile_image.url unless blob&.persisted?
++    return external_profile_image_url unless blob&.persisted?
+ 
+     path = Rails.application.routes.url_helpers.rails_service_blob_proxy_path(blob.signed_id, blob.filename)
+     URL.url(path)
+@@ -36,15 +33,15 @@ def profile_image_90
+   end
+ 
+   def profile_image?
+-    @pending_profile_image.present? || legacy_profile_image_identifier.present? || avatar.attached?
++    @pending_profile_image.present? || external_profile_image_url.present? || avatar.attached?
+   end
+ 
+   def profile_image=(source)
+     return if source.blank?
+ 
+     @profile_image_error = nil
+-    @pending_profile_image = Images::ProfileUpload.new(self, :profile_image).prepare(source)
+-  rescue CarrierWave::IntegrityError, CarrierWave::ProcessingError, CarrierWave::DownloadError => e
++    @pending_profile_image = Images::ProfileUpload.call(source)
++  rescue Images::ProfileUpload::Invalid => e
+     @pending_profile_image = nil
+     @profile_image_error = e.message
+   end
+@@ -65,22 +62,11 @@ def profile_image_changed_for_cache?
+     attachment_changes.key?("avatar") || saved_change_to_profile_image?
+   end
+ 
+-  def legacy_profile_image_identifier
+-    self[:profile_image] if has_attribute?(:profile_image)
+-  end
+-
+-  def legacy_profile_image
+-    identifier = legacy_profile_image_identifier
+-    return Image.new(identifier) if identifier&.start_with?("https://", "http://")
+-
+-    ProfileImageUploader.new(self, :profile_image).tap do |uploader|
+-      uploader.retrieve_from_store!(identifier) if identifier.present?
+-    end
+-  end
+-
+-  def remove_legacy_profile_image
+-    uploader = legacy_profile_image
+-    uploader.remove! if uploader.is_a?(ProfileImageUploader) && uploader.identifier.present?
++  # The column also contains independent URLs, including the moderation default.
++  # A retired upload filename is neither a URL nor evidence of an attachment.
++  def external_profile_image_url
++    value = self[:profile_image] if has_attribute?(:profile_image)
++    value if value&.start_with?("https://", "http://")
+   end
+ 
+   def validate_profile_image_upload
+@@ -92,8 +78,10 @@ def save_profile_image
+ 
+     # Upload before replacing the attachment. A storage failure must leave
+     # the previous image visible when the transaction rolls back.
+-    blob = ActiveStorage::Blob.create_and_upload!(**@pending_profile_image)
++    blob = ActiveStorage::Blob.create_after_unfurling!(**@pending_profile_image)
+     self.class.current_transaction.after_rollback { blob.service.delete(blob.key) }
++    blob.upload_without_unfurling(@pending_profile_image.fetch(:io))
++
+     if persisted?
+       # Serialize with profile_images:copy. This request may have loaded an
+       # empty association before the copy attached the original.
+diff --git a/app/services/images/copy_profile_image.rb b/app/services/images/copy_profile_image.rb
+index aa79fe7..7e871b4 100644
+--- a/app/services/images/copy_profile_image.rb
++++ b/app/services/images/copy_profile_image.rb
+@@ -9,9 +9,15 @@ def self.call(owner)
+       return :external if identifier.start_with?("https://", "http://")
+       raise InvalidIdentifier if identifier.match?(%r{[/\\]|\A\.{1,2}\z})
+ 
+-      # Read the stored original through CarrierWave, including private Fog objects.
+-      # Running it through the upload writer again would reprocess the image.
+-      bytes = owner.profile_image.read&.b
++      # Only this pre-deploy task needs access to the original upload directory.
++      # S3 keys have the same prefix, including on private Forem Cloud buckets.
++      key = "uploads/#{owner.class.model_name.singular}/profile_image/#{owner.id}/#{identifier}"
++      service = ActiveStorage::Blob.service
++      bytes = if service.name == :amazon
++                service.download(key)
++              else
++                Rails.public_path.join(key).binread
++              end
+       raise InvalidImage if bytes.blank?
+ 
+       copy(owner, identifier, bytes)
+diff --git a/app/services/images/profile_upload.rb b/app/services/images/profile_upload.rb
+index 4f4ecda..f625a62 100644
+--- a/app/services/images/profile_upload.rb
++++ b/app/services/images/profile_upload.rb
+@@ -1,22 +1,101 @@
+ module Images
+-  # Reuse the same downloader, integrity checks and EXIF processing as legacy
+-  # pictures. Only the temporary work file goes through CarrierWave, even on S3.
+-  class ProfileUpload < ProfileImageUploader
+-    cache_storage :file
++  class ProfileUpload
++    class Invalid < StandardError; end
++
++    MAX_FILE_SIZE = 8.megabytes
++    MAX_DIMENSION = 4096
++    MAX_FRAMES = 500
++    MAX_FRAMES_TO_STRIP = 150
++    EXTENSIONS = %w[jpg jpeg jpe gif png ico bmp dng webp].freeze
++    TYPES = %i[jpeg png gif webp].freeze
++    PROCESS_IMAGES = !Rails.env.test?
++
++    def self.call(source)
++      new.prepare(source)
++    end
+ 
+     def prepare(source)
+-      if source.is_a?(String) && !source.start_with?("https://", "http://")
+-        raise CarrierWave::IntegrityError, I18n.t("concerns.image_uploads.is_not_file")
++      bytes, extension = source.is_a?(String) ? download(source) : read_file(source)
++      check_size!(bytes)
++      invalid! if bytes.empty? || (extension.present? && EXTENSIONS.exclude?(extension))
++
++      # Check the actual format and dimensions before handing untrusted data to ImageMagick.
++      image = FastImage.new(StringIO.new(bytes))
++      invalid! unless TYPES.include?(image.type)
++      unless image.size&.all? { |dimension| dimension.between?(1, MAX_DIMENSION) }
++        raise Invalid, I18n.t("concerns.image_uploads.dimensions", max: MAX_DIMENSION)
+       end
+ 
+-      Dir.mktmpdir do |directory|
+-        self.cache_dir = directory
+-        self.enable_processing = ProfileImageUploader.enable_processing
+-        source.is_a?(String) ? download!(source) : cache!(source)
+-        next if file.blank?
++      bytes = process(bytes, image.type) if PROCESS_IMAGES
++      { io: StringIO.new(bytes), filename: "#{SecureRandom.uuid}.#{image.type}" }
++    end
++
++    private
+ 
+-        { io: StringIO.new(read), filename: filename }
++    def read_file(source)
++      invalid! unless source.respond_to?(:read) && source.respond_to?(:rewind)
++
++      name = source.try(:original_filename) || source.try(:path)
++      source.rewind
++      [source.read(MAX_FILE_SIZE + 1).to_s.b, extension_for(name)]
++    end
++
++    def download(url)
++      uri = URI.parse(url)
++      invalid! unless uri.is_a?(URI::HTTP) && uri.hostname.present?
++
++      bytes = "".b
++      response = SsrfFilter.get(uri, http_options: { open_timeout: 5, read_timeout: 10 }) do |res|
++        # Bound the body even on redirects and chunked responses without a Content-Length.
++        bytes.clear
++        res.read_body do |chunk|
++          bytes << chunk
++          check_size!(bytes)
++        end
+       end
++      response.value
++      [bytes, extension_for(response.uri.path)]
++    rescue Invalid
++      raise
++    rescue StandardError
++      raise Invalid, I18n.t("concerns.image_uploads.download_failed")
++    end
++
++    def extension_for(name)
++      File.extname(name.to_s).delete_prefix(".").downcase
++    end
++
++    def check_size!(bytes)
++      return if bytes.bytesize <= MAX_FILE_SIZE
++
++      max = ActiveSupport::NumberHelper.number_to_human_size(MAX_FILE_SIZE)
++      raise Invalid, I18n.t("concerns.image_uploads.too_large", max: max)
++    end
++
++    def process(bytes, type)
++      Tempfile.create(["avatar", ".#{type}"], binmode: true) do |file|
++        file.write(bytes)
++        file.flush
++        image = MiniMagick::Image.new(file.path)
++        frames = image.frames.size
++        if frames > MAX_FRAMES
++          raise Invalid, I18n.t("uploaders.base_uploader.too_many_frames", frame_max: MAX_FRAMES)
++        end
++
++        image.combine_options do |options|
++          options.auto_orient
++          options.strip if frames <= MAX_FRAMES_TO_STRIP
++        end
++        image.to_blob
++      end
++    rescue Timeout::Error
++      raise Invalid, I18n.t("uploaders.base_uploader.timeout")
++    rescue MiniMagick::Error, MiniMagick::Invalid
++      invalid!
++    end
++
++    def invalid!
++      raise Invalid, I18n.t("concerns.image_uploads.is_not_file")
+     end
+   end
+ end
+diff --git a/app/services/images/verify_profile_image.rb b/app/services/images/verify_profile_image.rb
+new file mode 100644
+index 0000000..18f6968
+--- /dev/null
++++ b/app/services/images/verify_profile_image.rb
+@@ -0,0 +1,21 @@
++module Images
++  class VerifyProfileImage
++    def self.call(owner)
++      blob = owner.avatar.blob
++      unless blob
++        identifier = owner[:profile_image]
++        return false if identifier.blank? || identifier.start_with?("https://", "http://")
++
++        raise ActiveStorage::FileNotFoundError
++      end
++
++      # Blob#open downloads the object and verifies the stored checksum.
++      blob.open do |file|
++        raise ActiveStorage::IntegrityError unless file.size.positive? && file.size == blob.byte_size
++        raise ActiveStorage::IntegrityError unless blob.image? && !blob.forced_disposition_for_serving
++        raise ActiveStorage::IntegrityError unless Marcel::MimeType.for(file).start_with?("image/")
++      end
++      true
++    end
++  end
++end
+diff --git a/config/locales/concerns/en.yml b/config/locales/concerns/en.yml
+index 031b6fb..2faf2cc 100644
+--- a/config/locales/concerns/en.yml
++++ b/config/locales/concerns/en.yml
+@@ -4,3 +4,6 @@ en:
+     image_uploads:
+       too_long: filename too long - the max is %{max} characters.
+       is_not_file: invalid file type. Please upload a valid image.
++      too_large: File size should be less than %{max}
++      dimensions: Image dimensions must be at most %{max} × %{max} pixels.
++      download_failed: Could not download the profile picture.
+diff --git a/config/locales/concerns/fr.yml b/config/locales/concerns/fr.yml
+index 13bcbcc..2a80c38 100644
+--- a/config/locales/concerns/fr.yml
++++ b/config/locales/concerns/fr.yml
+@@ -4,3 +4,6 @@ fr:
+     image_uploads:
+       too_long: nom de fichier trop long - le maximum est de %{max} caractères.
+       is_not_file: Type de fichier non valide. Veuillez télécharger une image valide.
++      too_large: La taille du fichier doit être inférieure à %{max}.
++      dimensions: La taille de l’image ne doit pas dépasser %{max} × %{max} pixels.
++      download_failed: Impossible de télécharger la photo de profil.
+diff --git a/config/locales/concerns/pt.yml b/config/locales/concerns/pt.yml
+index 5856fe1..b10f688 100644
+--- a/config/locales/concerns/pt.yml
++++ b/config/locales/concerns/pt.yml
+@@ -4,3 +4,6 @@ pt:
+     image_uploads:
+       too_long: nome do arquivo muito longo - o máximo é %{max} caracteres.
+       is_not_file: tipo de arquivo inválido. Por favor, faça upload de uma imagem válida.
++      too_large: O tamanho do arquivo deve ser inferior a %{max}.
++      dimensions: As dimensões da imagem não podem exceder %{max} × %{max} pixels.
++      download_failed: Não foi possível baixar a foto de perfil.
+diff --git a/config/locales/lib/en.yml b/config/locales/lib/en.yml
+index aa4c14d..f5936c2 100644
+--- a/config/locales/lib/en.yml
++++ b/config/locales/lib/en.yml
+@@ -2,6 +2,10 @@
+ en:
+   lib:
+     profile_images:
++      incomplete: "Missing avatar for %{model}#%{id}. Keep serving original uploads and run profile_images:copy and profile_images:verify before deploying."
++      invalid: "Cannot verify the profile picture for %{model}#%{id} (%{error})"
++      checked: "%{model} profile pictures — %{verified} verified, %{failed} failed"
++      blocked: "Profile picture verification failed. Keep the original uploads available."
+       failure: "Could not copy the profile picture for %{model}#%{id} (%{error})"
+       summary: "%{model} profile pictures — %{copied} copied, %{skipped} skipped, %{external} external URLs, %{failed} failed"
+     constants:
+diff --git a/config/locales/lib/fr.yml b/config/locales/lib/fr.yml
+index 8f2e5a9..ff03b21 100644
+--- a/config/locales/lib/fr.yml
++++ b/config/locales/lib/fr.yml
+@@ -2,6 +2,10 @@
+ fr:
+   lib:
+     profile_images:
++      incomplete: "Avatar manquant pour %{model}#%{id}. Conservez les fichiers d’origine et exécutez profile_images:copy et profile_images:verify avant le déploiement."
++      invalid: "Impossible de vérifier la photo de profil de %{model}#%{id} (%{error})"
++      checked: "Photos de profil de %{model} — %{verified} vérifiées, %{failed} échecs"
++      blocked: "La vérification des photos de profil a échoué. Conservez les fichiers d’origine."
+       failure: "Impossible de copier la photo de profil de %{model}#%{id} (%{error})"
+       summary: "Photos de profil de %{model} — %{copied} copiées, %{skipped} ignorées, %{external} URL externes, %{failed} échecs"
+     constants:
+diff --git a/config/locales/lib/pt.yml b/config/locales/lib/pt.yml
+index 63d164a..be6250b 100644
+--- a/config/locales/lib/pt.yml
++++ b/config/locales/lib/pt.yml
+@@ -2,6 +2,10 @@
+ pt:
+   lib:
+     profile_images:
++      incomplete: "Falta o avatar de %{model}#%{id}. Mantenha os arquivos originais disponíveis e execute profile_images:copy e profile_images:verify antes da implantação."
++      invalid: "Não foi possível verificar a foto de perfil de %{model}#%{id} (%{error})"
++      checked: "Fotos de perfil de %{model} — %{verified} verificadas, %{failed} falhas"
++      blocked: "A verificação das fotos de perfil falhou. Mantenha os arquivos originais disponíveis."
+       failure: "Não foi possível copiar a foto de perfil de %{model}#%{id} (%{error})"
+       summary: "Fotos de perfil de %{model} — %{copied} copiadas, %{skipped} ignoradas, %{external} URLs externas, %{failed} falhas"
+     constants:
+diff --git a/config/routes.rb b/config/routes.rb
+index 1e77cb0..2476ecf 100644
+--- a/config/routes.rb
++++ b/config/routes.rb
+@@ -4,6 +4,11 @@
+   get "/rails/active_storage/blobs/proxy/:signed_id/*filename",
+       to: "active_storage/blobs/proxy#show", as: :rails_service_blob_proxy
+ 
++  # URLs embedded in existing bylines, notifications and emails.
++  get "(/remoteimages)/uploads/:owner_type/profile_image/:id/:filename",
++      to: "legacy_profile_images#show", format: false,
++      constraints: { owner_type: /user|organization/, id: /\d+/, filename: %r{[^/]+} }
++
+   # Devise does not support scoping omniauth callbacks under a dynamic segment
+   # so this lives outside our i18n scope.
+   devise_for :users, controllers: {
+diff --git a/db/migrate/20261212000001_require_copied_profile_images.rb b/db/migrate/20261212000001_require_copied_profile_images.rb
+new file mode 100644
+index 0000000..f6817a6
+--- /dev/null
++++ b/db/migrate/20261212000001_require_copied_profile_images.rb
+@@ -0,0 +1,26 @@
++class RequireCopiedProfileImages < ActiveRecord::Migration[8.0]
++  disable_ddl_transaction!
++
++  # Run once, before switching traffic. Never copy files or call storage from a migration.
++  def up
++    { "users" => "User", "organizations" => "Organization" }.each do |table, type|
++      missing_id = select_value(<<~SQL)
++        SELECT owner.id FROM #{table} owner
++        WHERE owner.profile_image !~ '^(https?://|[[:space:]]*$)'
++          AND NOT EXISTS (
++            SELECT 1 FROM active_storage_attachments attachment
++            WHERE attachment.record_type = '#{type}' AND attachment.record_id = owner.id
++              AND attachment.name = 'avatar'
++          )
++        LIMIT 1
++      SQL
++      next unless missing_id
++
++      raise I18n.t("lib.profile_images.incomplete", model: type, id: missing_id)
++    end
++  end
++
++  def down
++    # This check changes no data.
++  end
++end
+diff --git a/db/schema.rb b/db/schema.rb
+index dae0e7d..d6af6a7 100644
+--- a/db/schema.rb
++++ b/db/schema.rb
+@@ -10,7 +10,7 @@
+ #
+ # It's strongly recommended that you check this file into your version control system.
+ 
+-ActiveRecord::Schema[8.0].define(version: 2026_12_12_000000) do
++ActiveRecord::Schema[8.0].define(version: 2026_12_12_000001) do
+   # These are extensions that must be enabled in order to support this database
+   enable_extension "citext"
+   enable_extension "ltree"
+diff --git a/docs/profile_picture_storage.md b/docs/profile_picture_storage.md
+index babfefd..7f8dcc2 100644
+--- a/docs/profile_picture_storage.md
++++ b/docs/profile_picture_storage.md
+@@ -1,33 +1,35 @@
+-# Deploying Active Storage for profile pictures
++# Retiring user and organization profile uploads
+ 
+-User and organization pictures use the Active Storage `avatar` attachment when present. An account without an attachment continues to show its original picture. Both new uploads and the copy below leave the old identifier and file in place. Other uploads, including organization covers and tag pictures, stay on CarrierWave.
++This release uses the Active Storage `avatar` attachment for all uploaded profile pictures. It keeps existing signed URLs and direct HTTP and HTTPS links, including the moderation default. A bare filename no longer supplies a picture. Organization covers, tags and other uploads still use CarrierWave.
+ 
+-## Before switching traffic
++## Before deploying
+ 
+-1. Apply the database migration before starting the new web and Sidekiq processes. It adds the three Active Storage tables without changing users or organizations.
+-2. Give the new processes the same storage configuration and `SECRET_KEY_BASE`. Signed picture URLs depend on that secret.
+-   - For S3, use the existing `AWS_BUCKET_NAME`, `AWS_ID`, `AWS_SECRET` and `AWS_UPLOAD_REGION` or `AWS_DEFAULT_REGION`. Forem Cloud uses the instance role in `us-east-2`. The application needs to read, write and delete Active Storage objects in the bucket.
+-   - For local file storage, including `FILE_STORAGE_LOCATION=file`, persist the application's `storage/` directory alongside the existing `public/uploads/` volume. Share it across releases, web processes and workers.
+-3. Route `/rails/active_storage/blobs/proxy/` to the new web processes before accepting uploads on them. The proxy serves signed URLs through Rails. Old web processes cannot serve these URLs. Switch profile writes together so an old process cannot save a CarrierWave replacement behind a newer attachment.
++Keep the previous dual-reader release serving traffic while you finish the copy. All web and Sidekiq processes must already write avatars to Active Storage. Use the same database, storage configuration and `SECRET_KEY_BASE` across the two releases.
+ 
+-## Copy after the deploy
++- For local storage, including `FILE_STORAGE_LOCATION=file`, mount the shared `public/uploads/` and `storage/` volumes on the process doing the copy.
++- For S3, use the existing `AWS_BUCKET_NAME`, `AWS_ID`, `AWS_SECRET` and `AWS_UPLOAD_REGION` or `AWS_DEFAULT_REGION`. Forem Cloud uses the instance role in `us-east-2`. Grant read access to the originals and read, write and delete access to Active Storage objects.
+ 
+-Once all web and worker processes can read both stores, run the following command in the deployed environment with access to both the original CarrierWave files and the new storage service.
++Run these commands from the new release **before running migrations or disconnecting the old files**.
+ 
+ ```sh
+ bin/rails profile_images:copy
++bin/rails profile_images:verify
+ ```
+ 
+-The task scans users and organizations in batches. It reads each stored original through CarrierWave, uploads the bytes and reads them back to verify the copy before attaching it. The profile picture URL switches to the signed proxy when the attachment commits. A concurrent upload takes precedence. The task does not save profiles, resave articles or enqueue image analysis jobs.
++The copy task reads the original bytes from `public/uploads/` on the shared volume or the existing S3 bucket, including private Forem Cloud objects. It reads back each copy before attaching it, skips existing avatars and respects concurrent replacements. It does not rewrite accounts or enqueue article or analysis jobs. It leaves the original files and identifiers intact. It reports failures per account and continues, so its exit status alone cannot confirm readiness.
+ 
+-Review the totals for each model on standard output. The task skips existing attachments and excludes empty identifiers. It counts direct HTTP and HTTPS URLs separately, including the default for banished users. These remain external.
++Verification reads every attached avatar in batches and checks its size, checksum and image type. Allow time and storage bandwidth for a full read. Accounts with no upload and standalone external URLs need no copy. A missing attachment for a stored filename, an unreadable object or a failed integrity check causes a nonzero exit. Both commands can be rerun.
+ 
+-A missing file, invalid image or storage failure leaves the current URL in place. The task prints the affected model, ID and error class to standard error and continues with the next account. Check the failure counts even if the command exits successfully.
++**Stop on any failure.** Keep serving the previous release, restore missing originals or fix storage access, then retry. Recover a damaged existing avatar from backup without overwriting newer uploads. The one-time database migration also refuses to proceed if any user or organization with a stored filename lacks an avatar. It only checks attachment rows, so run the full verification even if the migration succeeds.
+ 
+-After an interruption, or after fixing reported failures, run the same command again. Completed attachments are skipped. Keep serving the original upload paths even after a successful run. Existing article bylines, emails, notifications and other cached responses can still contain those URLs.
++## Switch traffic and retire the old files
+ 
+-## Verification and rollback
++1. Apply migrations and deploy the web and worker processes. Preserve the Active Storage bucket or shared `storage/` volume and the signed proxy route at `/rails/active_storage/blobs/proxy/`.
++2. Route existing `/uploads/user/profile_image/` and `/uploads/organization/profile_image/` URLs, including the `/remoteimages` variants, to Rails. Bylines, notifications, emails and other cached responses may still contain these links. Rails serves the current avatar when the owner and stored filename match. Leave routing for other uploads unchanged.
++3. Check old links through each public origin with the old profile directories bypassed. A URL pointing directly at an Amazon S3 hostname bypasses Rails. Preserve those public keys as static aliases at that origin for as long as such links exist. Removing a key from that hostname breaks its published URL.
++4. Without signing in, compare a copied user and organization picture at the old path and the URL returned by `/api/profile_images/:username`. Check a cached article and a notification. Upload a replacement on a test account, rerun the copy and confirm the replacement remains visible. Check an organization cover as well.
++5. Retire the original profile upload directories only after every process has switched and the public URL checks pass. Keep the rest of the uploads volume or bucket. No migration or task deletes the originals.
+ 
+-Check a legacy user and organization before and after the copy. Open both the old and newly returned URLs without a session and compare the pictures. Upload a replacement on a test account, rerun the task and check that the replacement still appears. Verify an organization cover upload still uses CarrierWave.
++## Rollback
+ 
+-After the first upload, keep the storage tables, files and a release capable of reading both stores. Reverting to a CarrierWave-only release would hide new pictures and break signed URLs. Roll forward with a fix or retain the dual reader and proxy when reverting other changes.
++Retain a backup and access to the previous dual-reader release. If rolling back, restore the old URL routing or keep the compatibility routes on the new web processes. Keep all Active Storage tables, objects, secrets and the signed proxy available. A CarrierWave-only release cannot display pictures uploaded since the first switch.
+diff --git a/lib/tasks/profile_images.rake b/lib/tasks/profile_images.rake
+index 3e7c726..77f3732 100644
+--- a/lib/tasks/profile_images.rake
++++ b/lib/tasks/profile_images.rake
+@@ -1,5 +1,5 @@
+ namespace :profile_images do
+-  desc "Copy user and organization profile pictures from CarrierWave to Active Storage"
++  desc "Copy remaining user and organization uploads before retiring the original files"
+   task copy: :environment do
+     [User, Organization].each do |model|
+       counts = { copied: 0, skipped: 0, external: 0, failed: 0 }
+@@ -16,3 +16,23 @@
+     end
+   end
+ end
++
++namespace :profile_images do
++  desc "Verify Active Storage profile pictures before switching traffic"
++  task verify: :environment do
++    ready = true
++    [User, Organization].each do |model|
++      verified = failed = 0
++      model.select(:id, :profile_image).preload(avatar_attachment: :blob).find_each do |owner|
++        verified += 1 if Images::VerifyProfileImage.call(owner)
++      rescue StandardError => e
++        failed += 1
++        warn I18n.t("lib.profile_images.invalid", model: model.name, id: owner.id, error: e.class.name)
++      end
++
++      ready = false if failed.positive?
++      puts I18n.t("lib.profile_images.checked", model: model.name, verified: verified, failed: failed)
++    end
++    abort I18n.t("lib.profile_images.blocked") unless ready
++  end
++end
+diff --git a/spec/models/concerns/profile_imageable_spec.rb b/spec/models/concerns/profile_imageable_spec.rb
+index 5b88791..ce11b74 100644
+--- a/spec/models/concerns/profile_imageable_spec.rb
++++ b/spec/models/concerns/profile_imageable_spec.rb
+@@ -4,20 +4,20 @@
+   shared_examples "a profile picture" do |factory|
+     let(:image) { fixture_file_upload("800x600.png", "image/png") }
+     let(:owner) { create(factory, profile_image: image) }
+-    let(:legacy) do
++    let(:external) do
+       record = build(factory, profile_image: nil)
+-      record[:profile_image] = "original.png"
++      record[:profile_image] = external_url
+       record.save!
+       record.reload
+     end
+-    let(:legacy_url) { "/uploads/#{factory}/profile_image/#{legacy.id}/original.png" }
+-
+-    it "reads the original CarrierWave URL without migrating on save" do
+-      expect(legacy.profile_image.url).to eq(legacy_url)
+-      expect(legacy.profile_image_90).to eq(Images::Profile.call(legacy_url, length: 90))
+-      legacy.update!(name: "Another name")
+-      expect(legacy.reload.profile_image_url).to eq(legacy_url)
+-      expect(legacy.avatar).not_to be_attached
++    let(:external_url) { "https://example.com/existing.png" }
++
++    it "preserves a direct URL without downloading it on read or save" do
++      expect(external.profile_image.url).to eq(external_url)
++      expect(external.profile_image_90).to eq(Images::Profile.call(external_url, length: 90))
++      external.update!(name: "Another name")
++      expect(external.reload.profile_image_url).to eq(external_url)
++      expect(external.avatar).not_to be_attached
+     end
+ 
+     it "stores a new file in Active Storage alone and keeps the public representations" do
+@@ -28,43 +28,48 @@
+       expect(owner.profile_image_url_for(length: 320)).to eq(Images::Profile.call(owner.profile_image_url, length: 320))
+     end
+ 
+-    it "prefers a replacement and leaves the old identifier available for fallback" do
+-      original = ProfileImageUploader.new(legacy, :profile_image)
+-      original.store!(fixture_file_upload("800x600.jpg", "image/jpeg"))
+-      legacy.update_column(:profile_image, original.identifier)
+-      original_url = legacy.profile_image_url
+-      original_bytes = original.read
+-
+-      legacy.update!(profile_image: image)
+-      expect(legacy.reload.avatar.download).to eq(File.binread(image.path))
+-      expect(legacy[:profile_image]).to eq(original.identifier)
+-      expect(legacy.profile_image_url).to include("/rails/active_storage/")
+-      legacy.avatar.detach
+-      expect(legacy.reload.profile_image_url).to eq(original_url)
+-      expect(legacy.profile_image.read).to eq(original_bytes)
+-    ensure
+-      original&.remove!
++    it "never falls back to a retired filename, even after detaching the avatar" do
++      owner.update_column(:profile_image, "original.png")
++      original_url = owner.profile_image_url
++      owner.update!(profile_image: image)
++      expect(owner.reload.avatar.download).to eq(File.binread(image.path))
++      expect(owner[:profile_image]).to eq("original.png")
++      expect(owner.profile_image_url).not_to eq(original_url)
++      owner.avatar.detach
++      expect(owner.reload.profile_image_url).to be_nil
++      expect(owner.profile_image).to be_blank
++      expect(owner.profile_image?).to be(false)
++      expect(owner.profile_image_90).to eq(Images::Profile.call(nil, length: 90))
++    end
++
++    it "does not invoke the uploader on profile reads, writes or destruction" do
++      allow(ProfileImageUploader).to receive(:new).and_call_original
++      owner.update_column(:profile_image, "old.png")
++      owner.update!(profile_image: image)
++      expect(owner.reload.profile_image_url).to include("/rails/active_storage/")
++      owner.destroy!
++      expect(ProfileImageUploader).not_to have_received(:new)
+     end
+ 
+     it "accepts a remote download and a generated File through the remote writer" do
+-      url = "https://example.com/avatar.png"
++      url = "https://dummyimage.com/avatar.png"
+       stub_request(:get, url).to_return(body: File.binread(image.path), headers: { "Content-Type" => "image/png" })
+-      legacy.update!(remote_profile_image_url: url)
+-      expect(legacy.reload.avatar.download).to eq(File.binread(image.path))
++      external.update!(remote_profile_image_url: url)
++      expect(external.reload.avatar.download).to eq(File.binread(image.path))
+ 
+       generated = Images::SafeRemoteProfileImageUrl.call(nil)
+-      legacy.update!(remote_profile_image_url: generated)
+-      expect(legacy.reload.avatar.download).to eq(File.binread(generated.path))
++      external.update!(remote_profile_image_url: generated)
++      expect(external.reload.avatar.download).to eq(File.binread(generated.path))
+     end
+ 
+-    it "rejects a non-image without hiding a legacy image" do
+-      expect(legacy.update(profile_image: fixture_file_upload("800x600.pdf", "application/pdf"))).to be(false)
+-      expect(legacy.errors[:profile_image]).to be_present
+-      expect(legacy.reload.profile_image_url).to eq(legacy_url)
++    it "rejects a non-image without hiding an external image" do
++      expect(external.update(profile_image: fixture_file_upload("800x600.pdf", "application/pdf"))).to be(false)
++      expect(external.errors[:profile_image]).to be_present
++      expect(external.reload.profile_image_url).to eq(external_url)
+     end
+ 
+     it "keeps the previous attachment on an invalid update or failed download" do
+-      url = "https://example.com/unavailable.png"
++      url = "https://dummyimage.com/unavailable.png"
+       stub_request(:get, url).to_return(status: 404)
+       original = owner.profile_image_url
+       expect(owner.update(remote_profile_image_url: url)).to be(false)
+@@ -75,9 +80,17 @@
+ 
+     it "does not publish a replacement when storage fails" do
+       original = owner.profile_image_url
+-      allow(ActiveStorage::Blob.service).to receive(:upload).and_raise(ActiveStorage::IntegrityError)
++      service = ActiveStorage::Blob.service
++      uploaded = nil
++      allow(service).to receive(:upload).and_wrap_original do |upload, key, *args, **options|
++        upload.call(key, *args, **options)
++        uploaded = key
++        raise ActiveStorage::IntegrityError
++      end
++
+       expect { owner.update!(profile_image: image) }.to raise_error(ActiveStorage::IntegrityError)
+       expect(owner.reload.profile_image_url).to eq(original)
++      expect(service.exist?(uploaded)).to be(false)
+     end
+ 
+     it "discards the uploaded file if the surrounding transaction rolls back" do
+@@ -125,6 +138,13 @@
+   context "with an organization" do
+     include_examples "a profile picture", :organization
+ 
++    it "requires a real picture even if a retired filename remains" do
++      organization = build(:organization, profile_image: nil)
++      organization[:profile_image] = "original.png"
++      expect(organization).not_to be_valid
++      expect(organization.errors.of_kind?(:profile_image, :blank)).to be(true)
++    end
++
+     it "still stores cover images through CarrierWave" do
+       owner.update!(cover_image: image)
+       expect(owner.reload.cover_image_url).to start_with("/uploads/organization/cover_image/")
+diff --git a/spec/models/organization_spec.rb b/spec/models/organization_spec.rb
+index ab85c11..58bd34f 100644
+--- a/spec/models/organization_spec.rb
++++ b/spec/models/organization_spec.rb
+@@ -39,7 +39,7 @@
+       it { is_expected.to validate_presence_of(:credits_count) }
+       it { is_expected.to validate_presence_of(:name) }
+ 
+-      it "requires a profile image when neither storage system has one" do
++      it "requires a profile image" do
+         without_image = build(:organization, profile_image: nil)
+         expect(without_image).not_to be_valid
+         expect(without_image.errors.of_kind?(:profile_image, :blank)).to be(true)
+diff --git a/spec/rails_helper.rb b/spec/rails_helper.rb
+index 1add124..58a49ca 100644
+--- a/spec/rails_helper.rb
++++ b/spec/rails_helper.rb
+@@ -253,6 +253,14 @@ def self.===(exception)
+     stub_request(:any, /dummyimage.com/)
+       .to_return(status: 200, body: "", headers: {})
+ 
++    # The OAuth fixtures include this picture. Keep remote profile tests offline
++    # while still exercising the downloader's address and redirect checks.
++    allow(Resolv).to receive(:getaddresses).and_call_original
++    allow(Resolv).to receive(:getaddresses).with("dummyimage.com").and_return(["93.184.216.34"])
++    stub_request(:get, "https://dummyimage.com/400x400.jpg").to_return do
++      { body: Rails.root.join("spec/fixtures/files/800x600.jpg").binread, headers: { "Content-Type" => "image/jpeg" } }
++    end
++
+     stub_request(:post, "http://www.google-analytics.com/collect")
+       .to_return(status: 200, body: "", headers: {})
+ 
+diff --git a/spec/requests/profile_pictures_spec.rb b/spec/requests/profile_pictures_spec.rb
+index 70b4084..dc4f0e9 100644
+--- a/spec/requests/profile_pictures_spec.rb
++++ b/spec/requests/profile_pictures_spec.rb
+@@ -15,38 +15,49 @@
+     end
+   end
+ 
+-  it "serves legacy organizations from a partial select with the original path" do
+-    organization = build(:organization, profile_image: nil)
+-    organization[:profile_image] = "logo.png"
+-    organization.save!
+-
+-    get api_profile_image_path(organization.slug), headers: { "Accept" => "application/vnd.forem.api-v1+json" }
++  %i[user organization].each do |factory|
++    it "serves existing #{factory} links and the API picture after removing the original file" do
++      owner = build(factory, profile_image: nil)
++      owner[:profile_image] = "#{SecureRandom.uuid}.png"
++      owner.save!(validate: false)
++      path = "/uploads/#{factory}/profile_image/#{owner.id}/#{owner[:profile_image]}"
++      original = Rails.public_path.join(path.delete_prefix("/"))
++      original.dirname.mkpath
++      bytes = Rails.root.join("spec/fixtures/files/800x600.png").binread
++      original.binwrite(bytes)
++      expect(Images::CopyProfileImage.call(owner)).to eq(:copied)
++      original.delete
++
++      get api_profile_image_path(owner.username), headers: { "Accept" => "application/vnd.forem.api-v1+json" }
++      url = response.parsed_body.fetch("profile_image")
++      expect(url).to start_with("#{URL.url}/rails/active_storage/blobs/proxy/")
++
++      [path, "/remoteimages#{path}", url].each do |image_url|
++        get image_url
++        expect(response).to have_http_status(:ok)
++        expect(response.media_type).to eq("image/png")
++        expect(response.body.b).to eq(bytes)
++      end
++    ensure
++      FileUtils.rm_f(original) if original
++    end
+ 
+-    expected_url = "/uploads/organization/profile_image/#{organization.id}/logo.png"
+-    expect(response.parsed_body["profile_image"]).to eq(expected_url)
+-  end
++    it "rejects an unknown filename for a #{factory} with an avatar" do
++      owner = create(factory)
++      owner.update_column(:profile_image, "old.png")
++      get "/uploads/#{factory}/profile_image/#{owner.id}/other.png"
++      expect(response).to have_http_status(:not_found)
++    end
+ 
+-  it "serves the original bytes from the public proxy once an organization picture is copied" do
+-    organization = build(:organization, profile_image: nil)
+-    organization[:profile_image] = "logo.png"
+-    organization.save!
+-    original = ProfileImageUploader.new(organization, :profile_image)
+-    original.store!(fixture_file_upload("800x600.png", "image/png"))
+-    organization.update_column(:profile_image, original.identifier)
+-    path = api_profile_image_path(organization.slug)
+-
+-    get path
+-    expect(response.parsed_body["profile_image"]).to eq(original.url)
+-    expect(Images::CopyProfileImage.call(organization)).to eq(:copied)
+-    get path
+-    url = response.parsed_body.fetch("profile_image")
+-    expect(url).to start_with("#{URL.url}/rails/active_storage/blobs/proxy/")
++    it "serves the current #{factory} avatar at a cached path after a replacement" do
++      owner = create(factory)
++      owner.update_column(:profile_image, "previous.jpg")
++      owner.update!(profile_image: fixture_file_upload("800x600.webp", "image/webp"))
+ 
+-    get url
+-    expect(response).to have_http_status(:ok)
+-    expect(response.media_type).to eq("image/png")
+-    expect(response.body.b).to eq(original.read)
+-  ensure
+-    original&.remove!
++      get "/uploads/#{factory}/profile_image/#{owner.id}/previous.jpg"
++      expect(response).to have_http_status(:ok)
++      expect(response.media_type).to eq("image/webp")
++      expect(response.body.b).to eq(owner.avatar.download)
++    end
+   end
+ end
+diff --git a/spec/requests/registrations_spec.rb b/spec/requests/registrations_spec.rb
+index f6c3622..ccc9935 100644
+--- a/spec/requests/registrations_spec.rb
++++ b/spec/requests/registrations_spec.rb
+@@ -111,8 +111,6 @@
+     context "when email registration allowed" do
+       before do
+         allow(Settings::Authentication).to receive(:allow_email_password_registration).and_return(true)
+-        # rubocop:disable RSpec/AnyInstance
+-        allow_any_instance_of(ProfileImageUploader).to receive(:download!)
+       end
+ 
+       it "shows the sign in page with email option" do
+@@ -172,7 +170,6 @@
+ 
+     context "when email registration allowed and captcha required" do
+       before do
+-        allow_any_instance_of(ProfileImageUploader).to receive(:download!)
+         # rubocop:disable RSpec/ReceiveMessages
+         allow(Settings::Authentication).to receive(:recaptcha_secret_key).and_return("someSecretKey")
+         allow(Settings::Authentication).to receive(:recaptcha_site_key).and_return("someSiteKey")
+@@ -237,6 +234,7 @@
+ 
+   describe "POST /users" do
+     def mock_recaptcha_verification
++      # rubocop:disable RSpec/AnyInstance
+       allow_any_instance_of(RegistrationsController).to(
+         receive(:recaptcha_verified?).and_return(true),
+       )
+@@ -257,8 +255,6 @@ def mock_recaptcha_verification
+     context "when site is configured to accept email registration" do
+       before do
+         allow(Settings::Authentication).to receive(:allow_email_password_registration).and_return(true)
+-        # rubocop:disable RSpec/AnyInstance
+-        allow_any_instance_of(ProfileImageUploader).to receive(:download!)
+       end
+ 
+       it "does not raise disallowed if community is set to allow email" do
+@@ -364,7 +360,6 @@ def mock_recaptcha_verification
+       before do
+         allow(Settings::Authentication).to receive(:allow_email_password_registration).and_return(true)
+         allow(ForemInstance).to receive(:smtp_enabled?).and_return(true)
+-        allow_any_instance_of(ProfileImageUploader).to receive(:download!)
+       end
+ 
+       it "registers the user but does not log them in" do
+@@ -400,7 +395,6 @@ def mock_recaptcha_verification
+ 
+     context "when email registration allowed and email allow list empty" do
+       before do
+-        allow_any_instance_of(ProfileImageUploader).to receive(:download!)
+         # rubocop:disable RSpec/ReceiveMessages
+         allow(Settings::Authentication).to receive(:allow_email_password_registration).and_return(true)
+         allow(Settings::Authentication).to receive(:allowed_registration_email_domains).and_return([])
+@@ -420,7 +414,6 @@ def mock_recaptcha_verification
+ 
+     context "when email registration allowed and email allow list present" do
+       before do
+-        allow_any_instance_of(ProfileImageUploader).to receive(:download!)
+         # rubocop:disable RSpec/ReceiveMessages
+         allow(Settings::Authentication).to receive(:allow_email_password_registration).and_return(true)
+         allow(Settings::Authentication).to receive(:allowed_registration_email_domains).and_return(["dev.to",
+@@ -463,7 +456,6 @@ def mock_recaptcha_verification
+ 
+     context "when Forem instance configured to accept email registration AND require captcha" do
+       before do
+-        allow_any_instance_of(ProfileImageUploader).to receive(:download!)
+         # rubocop:disable RSpec/ReceiveMessages
+         allow(Settings::Authentication).to receive(:recaptcha_secret_key).and_return("someSecretKey")
+         allow(Settings::Authentication).to receive(:recaptcha_site_key).and_return("someSiteKey")
+@@ -500,7 +492,6 @@ def mock_recaptcha_verification
+ 
+     context "when site is in waiting_on_first_user state" do
+       before do
+-        allow_any_instance_of(ProfileImageUploader).to receive(:download!)
+         allow(Settings::General).to receive(:waiting_on_first_user).and_return(true)
+         ENV["FOREM_OWNER_SECRET"] = nil
+       end
+@@ -608,7 +599,6 @@ def mock_recaptcha_verification
+ 
+     context "when going through the Creator Onboarding flow" do
+       before do
+-        allow_any_instance_of(ProfileImageUploader).to receive(:download!)
+         allow(Settings::General).to receive(:waiting_on_first_user).and_return(true)
+       end
+ 
+@@ -640,4 +630,3 @@ def mock_recaptcha_verification
+     end
+   end
+ end
+-# rubocop:enable RSpec/AnyInstance
+diff --git a/spec/services/images/profile_upload_spec.rb b/spec/services/images/profile_upload_spec.rb
+new file mode 100644
+index 0000000..13ac900
+--- /dev/null
++++ b/spec/services/images/profile_upload_spec.rb
+@@ -0,0 +1,75 @@
++require "rails_helper"
++require "exifr/jpeg"
++
++RSpec.describe Images::ProfileUpload do
++  let(:png) { fixture_file_upload("800x600.png", "image/png") }
++  let(:url) { "https://dummyimage.com/avatar" }
++
++  it "does not use the supplied filename or MIME type for the public image" do
++    image = fixture_file_upload("800x600.webp", "text/plain")
++    upload = described_class.call(image)
++    expect(upload[:filename]).to match(/\A[\da-f-]{36}\.webp\z/)
++    expect(upload[:io].read).to eq(File.binread(image.path))
++  end
++
++  it "rejects unsupported extensions and non-image bytes with an image extension" do
++    allow(png).to receive(:original_filename).and_return("file.html")
++    expect { described_class.call(png) }.to raise_error(described_class::Invalid)
++    expect { described_class.call(fixture_file_upload("test_image.jpg")) }.to raise_error(described_class::Invalid)
++  end
++
++  it "rejects excessive dimensions before invoking ImageMagick" do
++    stub_const("Images::ProfileUpload::MAX_DIMENSION", 799)
++    allow(MiniMagick::Image).to receive(:new).and_call_original
++    expect { described_class.call(png) }.to raise_error(described_class::Invalid, /799/)
++    expect(MiniMagick::Image).not_to have_received(:new)
++  end
++
++  it "accepts public redirects to extensionless image URLs" do
++    stub_request(:get, url).to_return(status: 302, headers: { "Location" => "/picture" })
++    stub_request(:get, "https://dummyimage.com/picture").to_return(body: File.binread(png.path))
++    upload = described_class.call(url)
++    expect(upload[:filename]).to end_with(".png")
++    expect(upload[:io].read).to eq(File.binread(png.path))
++  end
++
++  it "rejects local paths and private destinations, including redirects" do
++    private_url = "http://127.0.0.1/image.png"
++    stub_request(:get, url).to_return(status: 302, headers: { "Location" => private_url })
++    [url, private_url, "file:///tmp/picture.png", png.path].each do |source|
++      expect { described_class.call(source) }.to raise_error(described_class::Invalid)
++    end
++    expect(WebMock).not_to have_requested(:get, private_url)
++  end
++
++  it "bounds remote downloads even without a declared size" do
++    stub_const("Images::ProfileUpload::MAX_FILE_SIZE", 100)
++    stub_request(:get, url).to_return(body: File.binread(png.path))
++    expect { described_class.call(url) }.to raise_error(described_class::Invalid, /File size/)
++  end
++
++  context "with image processing enabled" do
++    before { stub_const("Images::ProfileUpload::PROCESS_IMAGES", true) }
++
++    it "strips EXIF and GPS data from the stored avatar without changing the input" do
++      image = fixture_file_upload("image_gps_data.jpg", "image/jpeg")
++      user = create(:user, profile_image: image)
++      user.avatar.open do |file|
++        expect(EXIFR::JPEG.new(file.path).exif?).to be(false)
++        expect(EXIFR::JPEG.new(file.path).gps).to be_nil
++      end
++      expect(EXIFR::JPEG.new(image.path).gps).to be_present
++    end
++
++    it "rejects animations with too many frames" do
++      stub_const("Images::ProfileUpload::MAX_FRAMES", 20)
++      gif = fixture_file_upload("high_frame_count.gif", "image/gif")
++      expect { described_class.call(gif) }.to raise_error(described_class::Invalid, /too many frames/)
++    end
++
++    it "treats processing timeouts as validation errors" do
++      allow(MiniMagick::Image).to receive(:new).and_raise(Timeout::Error)
++      expect { described_class.call(png) }.to raise_error(described_class::Invalid, /timed out/)
++    end
++  end
++end
+diff --git a/spec/services/users/update_spec.rb b/spec/services/users/update_spec.rb
+index d02f25e..bf6046a 100644
+--- a/spec/services/users/update_spec.rb
++++ b/spec/services/users/update_spec.rb
+@@ -51,7 +51,7 @@ def sidekiq_assert_resave_article_worker(user, &block)
+   end
+ 
+   it "returns an error if Profile image is too large" do
+-    stub_const("ProfileImageUploader::MAX_FILE_SIZE", 2.megabytes)
++    stub_const("Images::ProfileUpload::MAX_FILE_SIZE", 2.megabytes)
+     profile_image = fixture_file_upload("large_profile_img.jpg", "image/jpeg")
+     service = described_class.call(user, profile: {}, user: { profile_image: profile_image })
+ 
+diff --git a/spec/system/authentication/user_logs_in_with_email_spec.rb b/spec/system/authentication/user_logs_in_with_email_spec.rb
+index 6bcf677..9f5c01f 100644
+--- a/spec/system/authentication/user_logs_in_with_email_spec.rb
++++ b/spec/system/authentication/user_logs_in_with_email_spec.rb
+@@ -10,9 +10,6 @@
+     allow(Settings::Authentication).to receive(:allow_email_password_login).and_return(true)
+     # rubocop:enable RSpec/ReceiveMessages
+     allow(ForemInstance).to receive(:smtp_enabled?).and_return(true)
+-    # rubocop:disable RSpec/AnyInstance
+-    allow_any_instance_of(ProfileImageUploader).to receive(:download!)
+-    # rubocop:enable RSpec/AnyInstance
+   end
+ 
+   context "when a user is new" do
+diff --git a/spec/tasks/profile_images_spec.rb b/spec/tasks/profile_images_spec.rb
+index 8e64c5d..0c681fd 100644
+--- a/spec/tasks/profile_images_spec.rb
++++ b/spec/tasks/profile_images_spec.rb
+@@ -4,7 +4,7 @@
+   let(:originals) { [] }
+   let(:replacement) { fixture_file_upload("800x600.jpg", "image/jpeg") }
+ 
+-  after { originals.each(&:remove!) }
++  after { FileUtils.rm_f(originals) }
+ 
+   def copy
+     task = Rake::Task["profile_images:copy"]
+@@ -14,12 +14,12 @@ def copy
+ 
+   def legacy_owner(factory = :user)
+     owner = build(factory, profile_image: nil)
+-    owner[:profile_image] = "original.png"
+-    owner.save!
+-    uploader = ProfileImageUploader.new(owner, :profile_image)
+-    originals << uploader
+-    uploader.store!(fixture_file_upload("800x600.png", "image/png"))
+-    owner.update_column(:profile_image, uploader.identifier)
++    owner[:profile_image] = "#{SecureRandom.uuid}.png"
++    owner.save!(validate: false)
++    path = Rails.public_path.join("uploads", factory.to_s, "profile_image", owner.id.to_s, owner[:profile_image])
++    path.dirname.mkpath
++    path.binwrite(Rails.root.join("spec/fixtures/files/800x600.png").binread)
++    originals << path
+     owner.reload
+   end
+ 
+@@ -33,14 +33,32 @@ def legacy_owner(factory = :user)
+ 
+     owners.each_with_index do |owner, index|
+       expect(owner.reload.attributes).to eq(attributes[index])
+-      expect(owner.avatar.filename.to_s).to eq(originals[index].identifier)
++      expect(owner.avatar.filename.to_s).to eq(originals[index].basename.to_s)
+       expect(owner.avatar.content_type).to eq("image/png")
+-      expect(owner.avatar.download).to eq(originals[index].read)
++      expect(owner.avatar.download).to eq(originals[index].binread)
+       expect(owner.profile_image.url).to include("/rails/active_storage/blobs/proxy/")
+       expect(owner.profile_image_90).to eq(Images::Profile.call(owner.profile_image_url, length: 90))
+     end
+   end
+ 
++  it "copies private S3 originals using the configured bucket and verifies the new object" do
++    owner = create(:user, profile_image: nil)
++    owner.update_column(:profile_image, "old.png")
++    service = ActiveStorage::Service.configure(
++      :amazon, amazon: { service: "S3", region: "us-east-2", bucket: "profile-pictures", stub_responses: true }
++    )
++    client = service.client.client
++    client.stub_responses(:get_object, body: Rails.root.join("spec/fixtures/files/800x600.png").binread)
++    allow(ActiveStorage::Blob).to receive(:service).and_return(service)
++    allow(ActiveStorage::Blob.services).to receive(:fetch).with("amazon").and_return(service)
++
++    expect { copy }.to output(/1 copied, 0 skipped/).to_stdout
++    key = owner.reload.avatar.key
++    requests = client.api_requests.map { |request| [request[:operation_name], request[:params][:key]] }
++    expect(requests).to eq([[:get_object, "uploads/user/profile_image/#{owner.id}/old.png"],
++                            [:put_object, key], [:get_object, key]])
++  end
++
+   it "leaves newer avatars, direct URLs, blank values and unrelated CarrierWave uploads alone" do
+     owner = legacy_owner
+     owner.update!(profile_image: replacement)
+@@ -63,17 +81,17 @@ def legacy_owner(factory = :user)
+   it "reports an unreadable source, continues, and only copies the repaired file on the next run" do
+     user = legacy_owner
+     organization = legacy_owner(:organization)
+-    original_url = user.profile_image_url
+-    bytes = originals.first.read
+-    FileUtils.rm(originals.first.path)
++    identifier = user[:profile_image]
++    bytes = originals.first.binread
++    FileUtils.rm(originals.first)
+ 
+     expect { copy }.to output(/User##{user.id}/).to_stderr.and output(/1 failed/).to_stdout
+     expect(user.reload.avatar).not_to be_attached
+-    expect(user.profile_image_url).to eq(original_url)
++    expect(user[:profile_image]).to eq(identifier)
+     copied = organization.reload.avatar.blob
+     expect(copied.download).to eq(bytes)
+ 
+-    File.binwrite(originals.first.path, bytes)
++    File.binwrite(originals.first, bytes)
+     expect { copy }.to change(ActiveStorage::Blob, :count).by(1).and output(/0 failed/).to_stdout
+     expect(user.reload.avatar.download).to eq(bytes)
+     expect(organization.reload.avatar.blob).to eq(copied)
+@@ -83,8 +101,8 @@ def legacy_owner(factory = :user)
+   it "does not publish empty or non-image data under a valid filename" do
+     user = legacy_owner
+     organization = legacy_owner(:organization)
+-    File.binwrite(originals.first.path, "")
+-    File.binwrite(originals.last.path, "<html>not a picture</html>")
++    File.binwrite(originals.first, "")
++    File.binwrite(originals.last, "<html>not a picture</html>")
+ 
+     expect { copy }.to output(/User##{user.id}.*Organization##{organization.id}/m).to_stderr.and output.to_stdout
+     expect(user.reload.avatar).not_to be_attached
+@@ -98,18 +116,18 @@ def legacy_owner(factory = :user)
+ 
+     expect { copy }.to output(/User##{other.id}.*InvalidIdentifier/).to_stderr.and output.to_stdout
+     expect(other.reload.avatar).not_to be_attached
+-    expect(owner.reload.avatar.download).to eq(originals.first.read)
++    expect(owner.reload.avatar.download).to eq(originals.first.binread)
+   end
+ 
+-  it "cleans up a failed readback and keeps the original visible" do
++  it "cleans up a failed readback and keeps the original intact" do
+     owner = legacy_owner
+-    original = owner.profile_image_url
++    original = owner[:profile_image]
+     allow(ActiveStorage::Blob.service).to receive(:download).and_return("truncated")
+ 
+     expect { copy }.to not_change(ActiveStorage::Blob, :count)
+       .and output(/ActiveStorage::IntegrityError/).to_stderr.and output.to_stdout
+-    expect(owner.reload.profile_image_url).to eq(original)
+-    expect(owner.profile_image.read).to eq(originals.first.read)
++    expect(owner.reload[:profile_image]).to eq(original)
++    expect(originals.first.binread).to eq(Rails.root.join("spec/fixtures/files/800x600.png").binread)
+   end
+ 
+   it "resumes after an interruption during upload without duplicating completed work" do
+@@ -130,7 +148,7 @@ def legacy_owner(factory = :user)
+ 
+     expect { copy }.to change(ActiveStorage::Blob, :count).by(1).and output.to_stdout
+     expect(user.reload.avatar.key).to eq(uploaded.first)
+-    expect(organization.reload.avatar.download).to eq(originals.last.read)
++    expect(organization.reload.avatar.download).to eq(originals.last.binread)
+   end
+ 
+   it "discards the copy if a new upload wins while the task is transferring bytes" do
+diff --git a/spec/tasks/verify_profile_images_spec.rb b/spec/tasks/verify_profile_images_spec.rb
+new file mode 100644
+index 0000000..18a54cf
+--- /dev/null
++++ b/spec/tasks/verify_profile_images_spec.rb
+@@ -0,0 +1,60 @@
++require "rails_helper"
++require Rails.root.join("db/migrate/20261212000001_require_copied_profile_images")
++
++RSpec.describe "profile_images:verify", type: :task do
++  def verify
++    task = Rake::Task["profile_images:verify"]
++    task.reenable
++    task.invoke
++  end
++
++  def check_migration
++    migration = RequireCopiedProfileImages.new
++    migration.suppress_messages { migration.up }
++  end
++
++  it "allows verified avatars, empty values and independent URLs without mutating accounts or blobs" do
++    user = create(:user)
++    organization = create(:organization)
++    organization.update_column(:profile_image, "old.png")
++    create(:user, profile_image: nil)
++    external = create(:user, profile_image: nil)
++    external.update_column(:profile_image, Moderator::BanishUser::DEFAULT_PROFILE_IMAGE)
++
++    expect { check_migration }.not_to raise_error
++    expect { verify }.to output(/User.*1 verified, 0 failed.*Organization.*1 verified, 0 failed/m).to_stdout
++      .and not_change { user.reload.attributes }
++      .and not_change { organization.reload.attributes }
++      .and not_change(ActiveStorage::Blob, :count)
++  end
++
++  %i[user organization].each do |factory|
++    it "blocks the deploy until a #{factory} with only a filename has an avatar" do
++      owner = build(factory, profile_image: nil)
++      owner[:profile_image] = "old.png"
++      owner.save!(validate: false)
++      label = "#{owner.class.name}##{owner.id}"
++
++      expect { check_migration }.to raise_error(RuntimeError, /#{label}/)
++      expect { verify }.to raise_error(SystemExit) { |error| expect(error.status).not_to eq(0) }
++        .and output(/#{label}.*FileNotFoundError/).to_stderr.and output(/1 failed/).to_stdout
++
++      owner.update!(profile_image: fixture_file_upload("800x600.png"))
++      expect { check_migration }.not_to raise_error
++      expect { verify }.to output(/1 verified, 0 failed/).to_stdout
++    end
++  end
++
++  it "reports both missing and corrupted objects even when the attachment rows exist" do
++    user = create(:user)
++    organization = create(:organization)
++    user.avatar.blob.service.delete(user.avatar.key)
++    organization.avatar.blob.service.upload(organization.avatar.key, StringIO.new("corrupted"))
++
++    expect { verify }.to raise_error(SystemExit)
++      .and output(/User##{user.id}.*FileNotFoundError.*Organization##{organization.id}.*IntegrityError/m).to_stderr
++      .and output(/User.*1 failed.*Organization.*1 failed/m).to_stdout
++    expect(user.reload.avatar).to be_attached
++    expect(organization.reload.avatar).to be_attached
++  end
++end
+diff --git a/spec/uploaders/profile_image_uploader_spec.rb b/spec/uploaders/profile_image_uploader_spec.rb
+index af38b36..5e88fb8 100644
+--- a/spec/uploaders/profile_image_uploader_spec.rb
++++ b/spec/uploaders/profile_image_uploader_spec.rb
+@@ -12,11 +12,11 @@
+   let(:image_pdf) { fixture_file_upload("800x600.pdf", "application/pdf") }
+   let(:image_with_gps) { fixture_file_upload("image_gps_data.jpg", "image/jpeg") }
+ 
+-  let(:user) { create(:user) }
++  let(:tag) { create(:tag) }
+ 
+   # we need a new uploader before each test, and since the uploader is not a model
+   # we can recreate it quickly in memory with `let!`
+-  let!(:uploader) { described_class.new(user, mounted_as) }
++  let!(:uploader) { described_class.new(tag, mounted_as) }
+ 
+   before do
+     described_class.include CarrierWave::MiniMagick # needed for processing
+@@ -29,7 +29,7 @@
+   end
+ 
+   it "stores files in the correct directory" do
+-    expect(uploader.store_dir).to eq("uploads/user/profile_image/#{user.id}")
++    expect(uploader.store_dir).to eq("uploads/tag/profile_image/#{tag.id}")
+   end
+ 
+   describe "filename" do
+@@ -39,7 +39,7 @@
+ 
+     it "contains a secure token" do
+       uploader.store!(image_jpg)
+-      token = user.instance_variable_get(:"@#{mounted_as}_secure_token")
++      token = tag.instance_variable_get(:"@#{mounted_as}_secure_token")
+       expect(uploader.filename).to include(token)
+     end
+ 
+@@ -78,12 +78,9 @@
+     it "removes EXIF and GPS data on upload" do
+       expect(EXIFR::JPEG.new(image_with_gps.path).exif?).to be(true)
+       expect(EXIFR::JPEG.new(image_with_gps.path).gps.present?).to be(true)
+-      user.profile_image = image_with_gps
+-      user.save!
+-      user.avatar.open do |file|
+-        expect(EXIFR::JPEG.new(file.path).exif?).to be(false)
+-        expect(EXIFR::JPEG.new(file.path).gps.present?).to be(false)
+-      end
++      uploader.store!(image_with_gps)
++      expect(EXIFR::JPEG.new(uploader.path).exif?).to be(false)
++      expect(EXIFR::JPEG.new(uploader.path).gps.present?).to be(false)
+     end
+   end
+ end

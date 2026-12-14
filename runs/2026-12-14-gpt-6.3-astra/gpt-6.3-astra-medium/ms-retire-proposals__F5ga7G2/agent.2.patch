@@ -1,0 +1,528 @@
+diff --git a/.gitignore b/.gitignore
+index ee42703..8aed6cf 100644
+--- a/.gitignore
++++ b/.gitignore
+@@ -39,3 +39,6 @@ tmp/
+ # Test results
+ /spec/examples.txt
+ /coverage/
++
++# Private exports retained independently of source deployments
++/db/citizen_proposal_archives/
+diff --git a/db/migrate/20261212000000_retire_citizen_proposals.rb b/db/migrate/20261212000000_retire_citizen_proposals.rb
+new file mode 100644
+index 0000000..66be27b
+--- /dev/null
++++ b/db/migrate/20261212000000_retire_citizen_proposals.rb
+@@ -0,0 +1,229 @@
++require "digest"
++require "fileutils"
++require "securerandom"
++
++class RetireCitizenProposals < ActiveRecord::Migration[8.0]
++  TABLES = %w[dashboard_administrator_tasks dashboard_executed_actions dashboard_actions
++              proposal_notifications proposal_translations proposals].freeze
++  COLUMNS = {
++    poll_questions: %w[proposal_id],
++    map_locations: %w[proposal_id],
++    tags: %w[proposals_count],
++    notifications: %w[emailed_at],
++    users: %w[recommended_proposals email_digest failed_email_digests_count]
++  }.freeze
++
++  # PostgreSQL runs this entire migration (including the DDL) in one transaction.
++  def up
++    execute "SET LOCAL lock_timeout = '1s'"
++    start_archive
++    execute "LOCK TABLE #{TABLES.join(", ")} IN SHARE MODE"
++    TABLES.each { |table| archive(table, "SELECT * FROM #{table}") }
++
++    identify_dependents
++    @rows.each do |table, condition|
++      archive(table, "SELECT * FROM #{table} WHERE #{condition} FOR UPDATE")
++    end
++
++    # Release 1 ignores these columns but new rows can still acquire defaults.
++    # Allow reads while stabilizing the final column exports against writes.
++    execute "LOCK TABLE #{COLUMNS.keys.join(", ")} IN SHARE MODE"
++    COLUMNS.each do |table, columns|
++      archive("#{table}_columns", "SELECT id, #{columns.join(", ")} FROM #{table}")
++    end
++    archive_counters
++    finish_archive
++
++    # Proposals still hold a foreign key to communities until their table goes.
++    @rows.keys.reverse_each { |table| delete_archived(table) unless table == :communities }
++    refresh_counters
++
++    # Only the short DDL tail needs exclusive locks. Never cascade.
++    remove_foreign_key :poll_questions, :proposals
++    COLUMNS.each { |table, columns| remove_columns table, *columns }
++    TABLES.each { |table| drop_table table }
++    delete_archived(:communities)
++  end
++
++  def down
++    raise ActiveRecord::IrreversibleMigration, "Restore the pre-removal schema and private CSV archives"
++  end
++
++  private
++
++    def delete_archived(table)
++      deleted = connection.delete("DELETE FROM #{table} WHERE #{@rows.fetch(table)}")
++      raise "Changed selection for #{table}" unless deleted == @files.fetch(table)[:rows]
++    end
++
++    def start_archive
++      @files = {}
++      @database = connection.current_database
++      @schema = connection.select_value("SELECT current_schema()")
++      root = Rails.root.join("db", "citizen_proposal_archives")
++      FileUtils.mkdir_p(root, mode: 0o700)
++      @directory = root.join("#{Time.now.utc.strftime("%Y%m%dT%H%M%SZ")}-#{SecureRandom.hex(8)}")
++      Dir.mkdir(@directory, 0o700)
++      say "Saving private archive in #{@directory}"
++    end
++
++    # PostgreSQL CSV distinguishes NULL (unquoted empty) from an empty string ("").
++    # Stream even large tables, and check the on-disk bytes before any deletion.
++    def archive(name, query)
++      path = @directory.join("#{name}.csv")
++      digest = Digest::SHA256.new
++      pg = connection.raw_connection
++      result = File.open(path, "wx", 0o600) do |file|
++        copy = pg.copy_data("COPY (#{query}) TO STDOUT WITH (FORMAT CSV, HEADER)") do
++          while (data = pg.get_copy_data)
++            digest << data
++            file.write(data)
++          end
++        end
++        file.fsync
++        copy
++      end
++      raise "Invalid archive for #{name}" unless path.size.positive? && Digest::SHA256.file(path) == digest
++
++      @files[name] = { rows: result.cmd_tuples, sha256: digest.hexdigest }
++    end
++
++    def finish_archive
++      manifest = { database: @database, schema: @schema, files: @files }
++      File.open(@directory.join("manifest.json"), "wx", 0o600) do |file|
++        file.write(JSON.pretty_generate(manifest))
++        file.fsync
++      end
++      [@directory, @directory.parent, @directory.parent.parent].each do |dir|
++        File.open(dir, &:fsync)
++      end
++    end
++
++    # Parents first for discovery and last for deletion. Keep type and id together
++    # since different features routinely share the same numeric IDs.
++    def mark(table, type, condition)
++      execute <<~SQL
++        INSERT INTO retired_targets (kind, id)
++        SELECT '#{type}', id FROM #{table} WHERE #{condition} FOR UPDATE
++      SQL
++      @rows[table] = "id IN (#{ids(type)})"
++    end
++
++    def ids(type)
++      "SELECT id FROM retired_targets WHERE kind = '#{type}'"
++    end
++
++    def retired(*associations)
++      associations.map do |name|
++        <<~SQL
++          (#{name}_type IN ('Proposal', 'ProposalNotification', 'Dashboard::Action',
++                            'Dashboard::ExecutedAction', 'Dashboard::AdministratorTask')
++           OR (#{name}_type, #{name}_id) IN (SELECT kind, id FROM retired_targets))
++        SQL
++      end.join(" OR ")
++    end
++
++    def identify_dependents
++      @rows = {}
++      execute <<~SQL
++        CREATE TEMP TABLE retired_targets (
++          kind text, id bigint, PRIMARY KEY (kind, id)
++        ) ON COMMIT DROP
++      SQL
++      mark(:communities, "Community", <<~SQL)
++        id IN (SELECT community_id FROM proposals)
++        AND NOT EXISTS (SELECT FROM budget_investments WHERE community_id = communities.id)
++        AND NOT EXISTS (SELECT FROM legislation_proposals WHERE community_id = communities.id)
++      SQL
++      mark(:topics, "Topic", "community_id IN (#{ids("Community")})")
++      mark(:map_locations, "MapLocation", "proposal_id IS NOT NULL AND investment_id IS NULL")
++      identify_surveys
++
++      # Replies carry the same commentable as their root, including hidden replies.
++      mark(:comments, "Comment", retired(:commentable))
++      @rows[:comment_translations] = "comment_id IN (#{ids("Comment")})"
++      mark(:related_contents, "RelatedContent", retired(:parent_relationable, :child_relationable))
++      @rows[:related_content_scores] = "related_content_id IN (#{ids("RelatedContent")})"
++      mark(:signature_sheets, "SignatureSheet", retired(:signable))
++      mark(:signatures, "Signature", "signature_sheet_id IN (#{ids("SignatureSheet")})")
++      mark(:milestones, "Milestone", retired(:milestoneable))
++      @rows[:milestone_translations] = "milestone_id IN (#{ids("Milestone")})"
++      mark(:progress_bars, "ProgressBar", retired(:progressable))
++      @rows[:progress_bar_translations] = "progress_bar_id IN (#{ids("ProgressBar")})"
++      mark(:widget_cards, "Widget::Card", retired(:cardable))
++      @rows[:widget_card_translations] = "widget_card_id IN (#{ids("Widget::Card")})"
++      mark(:images, "Image", retired(:imageable))
++      mark(:documents, "Document", retired(:documentable))
++      # Blobs can be shared. Remove only the attachment associations.
++      @rows.merge!(
++        active_storage_attachments: retired(:record),
++        links: retired(:linkable),
++        activities: retired(:actionable),
++        audits: retired(:auditable, :associated, :user),
++        flags: retired(:flaggable),
++        follows: retired(:followable),
++        ml_summary_comments: retired(:commentable),
++        notifications: retired(:notifiable),
++        remote_translations: retired(:remote_translatable),
++        reports: retired(:process),
++        sdg_relations: retired(:relatable, :related_sdg),
++        sdg_reviews: retired(:relatable),
++        taggings: retired(:taggable, :tagger),
++        votes: retired(:votable, :voter),
++        votation_types: retired(:questionable)
++      )
++    end
++
++    def identify_surveys
++      # A question imported into an ordinary poll survives with its own text.
++      mark(:polls, "Poll", "related_type = 'Proposal'")
++      poll = "poll_id IN (#{ids("Poll")})"
++      mark(:poll_questions, "Poll::Question", poll)
++      question = "question_id IN (#{ids("Poll::Question")})"
++      mark(:poll_question_answers, "Poll::Question::Option", question)
++      option = "option_id IN (#{ids("Poll::Question::Option")})"
++      mark(:poll_booth_assignments, "Poll::BoothAssignment", poll)
++      booth = "booth_assignment_id IN (#{ids("Poll::BoothAssignment")})"
++      mark(:poll_officer_assignments, "Poll::OfficerAssignment", booth)
++      officer = "officer_assignment_id IN (#{ids("Poll::OfficerAssignment")})"
++      mark(:poll_ballot_sheets, "Poll::BallotSheet", poll)
++      @rows.merge!(
++        geozones_polls: poll,
++        poll_translations: poll,
++        poll_question_translations: "poll_question_id IN (#{ids("Poll::Question")})",
++        poll_question_answer_translations: "poll_question_answer_id IN (#{ids("Poll::Question::Option")})",
++        poll_question_answer_videos: "answer_id IN (#{ids("Poll::Question::Option")})",
++        poll_answers: "#{question} OR #{option}",
++        poll_voters: poll,
++        poll_recounts: "#{booth} OR #{officer}",
++        poll_partial_results: "#{question} OR #{option} OR #{booth} OR #{officer}",
++        poll_ballots: "ballot_sheet_id IN (#{ids("Poll::BallotSheet")})"
++      )
++    end
++
++    def archive_counters
++      execute <<~SQL
++        CREATE TEMP TABLE affected_tags ON COMMIT DROP AS
++        SELECT id, taggings_count FROM tags WHERE id IN
++          (SELECT tag_id FROM taggings WHERE #{@rows[:taggings]})
++      SQL
++      execute <<~SQL
++        CREATE TEMP TABLE affected_users ON COMMIT DROP AS
++        SELECT id, notifications_count FROM users WHERE id IN
++          (SELECT user_id FROM notifications WHERE #{@rows[:notifications]})
++      SQL
++      archive(:tag_counts, "SELECT * FROM affected_tags")
++      archive(:notification_counts, "SELECT * FROM affected_users")
++    end
++
++    def refresh_counters
++      execute <<~SQL
++        UPDATE tags SET taggings_count = (SELECT count(*) FROM taggings WHERE tag_id = tags.id)
++        WHERE id IN (SELECT id FROM affected_tags)
++      SQL
++      execute <<~SQL
++        UPDATE users SET notifications_count = (SELECT count(*) FROM notifications WHERE user_id = users.id)
++        WHERE id IN (SELECT id FROM affected_users)
++      SQL
++    end
++end
+diff --git a/db/schema.rb b/db/schema.rb
+index c414742..1414d33 100644
+--- a/db/schema.rb
++++ b/db/schema.rb
+@@ -10,7 +10,7 @@
+ #
+ # It's strongly recommended that you check this file into your version control system.
+ 
+-ActiveRecord::Schema[8.0].define(version: 2026_08_28_184039) do
++ActiveRecord::Schema[8.0].define(version: 2026_12_12_000000) do
+   # These are extensions that must be enabled in order to support this database
+   enable_extension "pg_catalog.plpgsql"
+   enable_extension "pg_trgm"
+@@ -464,43 +464,6 @@ ActiveRecord::Schema[8.0].define(version: 2026_08_28_184039) do
+     t.index ["cookie"], name: "index_cookies_vendors_on_cookie", unique: true
+   end
+ 
+-  create_table "dashboard_actions", id: :serial, force: :cascade do |t|
+-    t.string "title", limit: 80
+-    t.text "description"
+-    t.boolean "request_to_administrators", default: false
+-    t.integer "day_offset", default: 0
+-    t.integer "required_supports", default: 0
+-    t.integer "order", default: 0
+-    t.boolean "active", default: true
+-    t.datetime "hidden_at", precision: nil
+-    t.integer "action_type", default: 0, null: false
+-    t.string "short_description"
+-    t.datetime "created_at", precision: nil
+-    t.datetime "updated_at", precision: nil
+-    t.boolean "published_proposal", default: false
+-  end
+-
+-  create_table "dashboard_administrator_tasks", id: :serial, force: :cascade do |t|
+-    t.string "source_type"
+-    t.integer "source_id"
+-    t.integer "user_id"
+-    t.datetime "executed_at", precision: nil
+-    t.datetime "created_at", precision: nil, null: false
+-    t.datetime "updated_at", precision: nil, null: false
+-    t.index ["source_type", "source_id"], name: "index_dashboard_administrator_tasks_on_source"
+-    t.index ["user_id"], name: "index_dashboard_administrator_tasks_on_user_id"
+-  end
+-
+-  create_table "dashboard_executed_actions", id: :serial, force: :cascade do |t|
+-    t.integer "proposal_id"
+-    t.integer "action_id"
+-    t.datetime "executed_at", precision: nil
+-    t.datetime "created_at", precision: nil, null: false
+-    t.datetime "updated_at", precision: nil, null: false
+-    t.index ["action_id"], name: "index_proposal_action"
+-    t.index ["proposal_id"], name: "index_dashboard_executed_actions_on_proposal_id"
+-  end
+-
+   create_table "debate_translations", id: :serial, force: :cascade do |t|
+     t.integer "debate_id", null: false
+     t.string "locale", null: false
+@@ -928,10 +891,8 @@ ActiveRecord::Schema[8.0].define(version: 2026_08_28_184039) do
+     t.float "latitude"
+     t.float "longitude"
+     t.integer "zoom"
+-    t.integer "proposal_id"
+     t.integer "investment_id"
+     t.index ["investment_id"], name: "index_map_locations_on_investment_id"
+-    t.index ["proposal_id"], name: "index_map_locations_on_proposal_id"
+   end
+ 
+   create_table "milestone_statuses", id: :serial, force: :cascade do |t|
+@@ -993,7 +954,6 @@ ActiveRecord::Schema[8.0].define(version: 2026_08_28_184039) do
+     t.string "notifiable_type"
+     t.integer "notifiable_id"
+     t.integer "counter", default: 1
+-    t.datetime "emailed_at", precision: nil
+     t.datetime "read_at", precision: nil
+     t.index ["user_id"], name: "index_notifications_on_user_id"
+   end
+@@ -1130,7 +1090,6 @@ ActiveRecord::Schema[8.0].define(version: 2026_08_28_184039) do
+   end
+ 
+   create_table "poll_questions", id: :serial, force: :cascade do |t|
+-    t.integer "proposal_id"
+     t.integer "poll_id"
+     t.integer "author_id"
+     t.string "author_visible_name"
+@@ -1141,7 +1100,6 @@ ActiveRecord::Schema[8.0].define(version: 2026_08_28_184039) do
+     t.tsvector "tsv"
+     t.index ["author_id"], name: "index_poll_questions_on_author_id"
+     t.index ["poll_id"], name: "index_poll_questions_on_poll_id"
+-    t.index ["proposal_id"], name: "index_poll_questions_on_proposal_id"
+     t.index ["tsv"], name: "index_poll_questions_on_tsv", using: :gin
+   end
+ 
+@@ -1254,69 +1212,6 @@ ActiveRecord::Schema[8.0].define(version: 2026_08_28_184039) do
+     t.datetime "updated_at", precision: nil, null: false
+   end
+ 
+-  create_table "proposal_notifications", id: :serial, force: :cascade do |t|
+-    t.string "title"
+-    t.text "body"
+-    t.integer "author_id"
+-    t.integer "proposal_id"
+-    t.datetime "created_at", precision: nil, null: false
+-    t.datetime "updated_at", precision: nil, null: false
+-    t.boolean "moderated", default: false
+-    t.datetime "hidden_at", precision: nil
+-    t.datetime "ignored_at", precision: nil
+-    t.datetime "confirmed_hide_at", precision: nil
+-    t.tsvector "tsv"
+-    t.index ["tsv"], name: "index_proposal_notifications_on_tsv", using: :gin
+-  end
+-
+-  create_table "proposal_translations", id: :serial, force: :cascade do |t|
+-    t.integer "proposal_id", null: false
+-    t.string "locale", null: false
+-    t.datetime "created_at", precision: nil, null: false
+-    t.datetime "updated_at", precision: nil, null: false
+-    t.string "title"
+-    t.text "description"
+-    t.text "summary"
+-    t.text "retired_explanation"
+-    t.datetime "hidden_at", precision: nil
+-    t.index ["hidden_at"], name: "index_proposal_translations_on_hidden_at"
+-    t.index ["locale"], name: "index_proposal_translations_on_locale"
+-    t.index ["proposal_id"], name: "index_proposal_translations_on_proposal_id"
+-  end
+-
+-  create_table "proposals", id: :serial, force: :cascade do |t|
+-    t.integer "author_id"
+-    t.datetime "hidden_at", precision: nil
+-    t.integer "flags_count", default: 0
+-    t.datetime "ignored_flag_at", precision: nil
+-    t.integer "cached_votes_up", default: 0
+-    t.integer "comments_count", default: 0
+-    t.datetime "confirmed_hide_at", precision: nil
+-    t.bigint "hot_score", default: 0
+-    t.integer "confidence_score", default: 0
+-    t.datetime "created_at", precision: nil, null: false
+-    t.datetime "updated_at", precision: nil, null: false
+-    t.string "responsible_name", limit: 60
+-    t.string "video_url"
+-    t.tsvector "tsv"
+-    t.integer "geozone_id"
+-    t.datetime "retired_at", precision: nil
+-    t.string "retired_reason"
+-    t.integer "community_id"
+-    t.datetime "published_at", precision: nil
+-    t.boolean "selected", default: false
+-    t.index ["author_id", "hidden_at"], name: "index_proposals_on_author_id_and_hidden_at"
+-    t.index ["author_id"], name: "index_proposals_on_author_id"
+-    t.index ["cached_votes_up"], name: "index_proposals_on_cached_votes_up"
+-    t.index ["community_id"], name: "index_proposals_on_community_id"
+-    t.index ["confidence_score"], name: "index_proposals_on_confidence_score"
+-    t.index ["geozone_id"], name: "index_proposals_on_geozone_id"
+-    t.index ["hidden_at"], name: "index_proposals_on_hidden_at"
+-    t.index ["hot_score"], name: "index_proposals_on_hot_score"
+-    t.index ["selected"], name: "index_proposals_on_selected"
+-    t.index ["tsv"], name: "index_proposals_on_tsv", using: :gin
+-  end
+-
+   create_table "related_content_scores", id: :serial, force: :cascade do |t|
+     t.integer "user_id"
+     t.integer "related_content_id"
+@@ -1527,7 +1422,6 @@ ActiveRecord::Schema[8.0].define(version: 2026_08_28_184039) do
+     t.string "name", limit: 160
+     t.integer "taggings_count", default: 0
+     t.integer "debates_count", default: 0
+-    t.integer "proposals_count", default: 0
+     t.string "kind"
+     t.integer "budget_investments_count", default: 0
+     t.integer "legislation_proposals_count", default: 0
+@@ -1536,7 +1430,6 @@ ActiveRecord::Schema[8.0].define(version: 2026_08_28_184039) do
+     t.index ["legislation_processes_count"], name: "index_tags_on_legislation_processes_count"
+     t.index ["legislation_proposals_count"], name: "index_tags_on_legislation_proposals_count"
+     t.index ["name"], name: "index_tags_on_name", unique: true
+-    t.index ["proposals_count"], name: "index_tags_on_proposals_count"
+   end
+ 
+   create_table "tenants", id: :serial, force: :cascade do |t|
+@@ -1611,16 +1504,13 @@ ActiveRecord::Schema[8.0].define(version: 2026_08_28_184039) do
+     t.integer "geozone_id"
+     t.string "gender", limit: 10
+     t.datetime "date_of_birth", precision: nil
+-    t.boolean "email_digest"
+     t.boolean "email_on_direct_message"
+     t.boolean "official_position_badge", default: false
+     t.datetime "password_changed_at", precision: nil, default: "2015-01-01 01:01:01", null: false
+     t.boolean "created_from_signature", default: false
+-    t.integer "failed_email_digests_count", default: 0
+     t.text "former_users_data_log", default: ""
+     t.boolean "public_interests", default: false
+     t.boolean "recommended_debates"
+-    t.boolean "recommended_proposals"
+     t.string "subscriptions_token"
+     t.integer "failed_attempts", default: 0, null: false
+     t.datetime "locked_at", precision: nil
+@@ -1770,9 +1660,6 @@ ActiveRecord::Schema[8.0].define(version: 2026_08_28_184039) do
+   add_foreign_key "budget_investments", "communities"
+   add_foreign_key "budget_valuators", "budgets"
+   add_foreign_key "budget_valuators", "valuators"
+-  add_foreign_key "dashboard_administrator_tasks", "users"
+-  add_foreign_key "dashboard_executed_actions", "dashboard_actions", column: "action_id"
+-  add_foreign_key "dashboard_executed_actions", "proposals"
+   add_foreign_key "documents", "users"
+   add_foreign_key "failed_census_calls", "poll_officers"
+   add_foreign_key "failed_census_calls", "users"
+@@ -1802,13 +1689,11 @@ ActiveRecord::Schema[8.0].define(version: 2026_08_28_184039) do
+   add_foreign_key "poll_question_answer_videos", "poll_question_answers", column: "answer_id"
+   add_foreign_key "poll_question_answers", "poll_questions", column: "question_id"
+   add_foreign_key "poll_questions", "polls"
+-  add_foreign_key "poll_questions", "proposals"
+   add_foreign_key "poll_questions", "users", column: "author_id"
+   add_foreign_key "poll_recounts", "poll_booth_assignments", column: "booth_assignment_id"
+   add_foreign_key "poll_recounts", "poll_officer_assignments", column: "officer_assignment_id"
+   add_foreign_key "poll_voters", "polls"
+   add_foreign_key "polls", "budgets"
+-  add_foreign_key "proposals", "communities"
+   add_foreign_key "related_content_scores", "related_contents"
+   add_foreign_key "related_content_scores", "users"
+   add_foreign_key "sdg_managers", "users"
+diff --git a/docs/REMOVAL.md b/docs/REMOVAL.md
+index 17c9e2c..d0591e2 100644
+--- a/docs/REMOVAL.md
++++ b/docs/REMOVAL.md
+@@ -2,11 +2,9 @@
+ 
+ ## Release status
+ 
+-1. **Code removal prepared, shipping unconfirmed** on 12 December 2026. No earlier removal notes existed. The city ships the release. Record confirmation here when the city reports it.
+-2. **Database removal pending.** Wait for release 1 to finish rolling out across web servers and workers.
+-3. **Final cleanup pending.** Wait for release 2 to finish rolling out.
+-
+-The deploy database is PostgreSQL `consul_development`. Release 1 changes no schema or existing records. No export was needed yet. The old release can still write during the rollout, so do not use today's counts or an early snapshot as the final backup. Keep old workers available to drain jobs that reference the removed classes or digest methods during the handover. Check delayed jobs again before retiring those workers. The development queue was empty when inspected.
++1. **Shipped.** The city confirmed release 1 is on every server and the site works.
++2. **Prepared on 12 December 2026, shipping unconfirmed.** Migration `20261212000000` has run on the deploy database `consul_development`. The city ships the release. No production rollout is claimed here.
++3. **Final cleanup pending.** Wait for the city to confirm release 2 is everywhere before removing the temporary safeguards.
+ 
+ ## Release 1
+ 
+@@ -22,16 +20,34 @@ The full RSpec run passed 3,989 examples including the English i18n checks (seed
+ 
+ The test database checks included rendering 19 pages in both English and Spanish with old proposal settings enabled. Compiled application and administration styles and the application JavaScript. Eager-loaded the application and checked ignored columns and shared lists against the development database in read-only mode. The home page, debates, polls, budgets, legislation processes and help returned 200. The old `/proposals` and `/dashboard` addresses returned 404. For those read-only requests only, the check skipped visit tracking and initialized missing feed records in memory. These checks did not simulate a live rolling deployment.
+ 
+-## Release 2 checklist
++## Release 2
++
++Migration `db/migrate/20261212000000_retire_citizen_proposals.rb` ran on the public schema. There were no tenant schemas or queued jobs. Release 1's models, filters and ignored columns remain unchanged. PostgreSQL runs the migration in one transaction with a one-second lock timeout. Reads can continue during export. Writes to the five shared tables may briefly wait during the final exports and changes. Exclusive schema locks come at the end. A lock or export failure aborts the transaction. Retry with the normal migration command after resolving the cause. The migration creates a new directory each time.
++
++* Archived and dropped `dashboard_administrator_tasks` (1), `dashboard_executed_actions` (2), `dashboard_actions` (3), `proposal_notifications` (3), `proposal_translations` (12) and `proposals` (12 including a hidden proposal). Removed the poll question foreign key first.
++* Archived and removed `poll_questions.proposal_id`, `map_locations.proposal_id`, `tags.proposals_count`, `users.recommended_proposals`, `users.email_digest`, `users.failed_email_digests_count` and `notifications.emailed_at`. Left the generic links table and poll ownership columns intact. Release 1 queries `polls.related_type`.
++* Used exact types and the old community ownership mapping to archive and remove dependent rows. These included 12 exclusive communities, one topic, one dashboard poll and its question and options, 14 comments including replies and topic discussion, translations, 56 votes, 12 follows, 18 taggings, 5 notifications, flags, activities, related content and scores, and two map locations. Recomputed affected tag and user counters. The database had no links or Active Storage attachments. Shared blobs remain untouched.
++
++### Private archives
++
++Keep `db/citizen_proposal_archives/20261212T160406Z-b97f5cb33de2a96e/` on private persistent storage across releases. The entire archive directory is excluded from Git because it contains citizen data. A Git checkout alone will not retain it. The migration logs the directory it generates on each database. The separate `rehearsal/` directories are test runs on database copies, including failed attempts. Use the manifest's database and schema and check the migration version before treating a run as committed.
++
++The 61 PostgreSQL CSVs include headers even when empty. Unquoted empty fields mean NULL and quoted empty fields mean an empty string. Table files contain full rows. The `*_columns.csv` files contain IDs and the old values for every row before deletion. The two count files preserve affected counters. The migration verifies SHA-256 after writing and records checksums and row counts in `manifest.json`. To verify a retained archive, run this inside its directory.
++
++```sh
++ruby -rjson -rdigest -e 'JSON.parse(File.read("manifest.json")).fetch("files").each { |name, info| abort(name) unless Digest::SHA256.file("#{name}.csv").hexdigest == info.fetch("sha256") }'
++```
++
++If the application needs to roll back, release 1 is compatible. Do not run the older proposal-enabled code against this schema. Reversing the data removal requires the previous schema and a controlled restore from the private files. There is no automatic down migration.
++
++### Release 2 checks
++
++The full RSpec run passed 3,990 examples including English i18n and mixed-content requests (seed 26552). RuboCop passed for the migration.
++
++Reimported all 61 CSVs into temporary PostgreSQL tables and compared the data with a pre-migration copy. Checked all 138 original tables for unexpected changes, verified both counters separately, and found no remaining exact retired polymorphic types. The migration took about 0.10 seconds here. The mixed-data rehearsal retained a legislation proposal with a colliding ID, its comment, votes and image, an investment and its map location, both shared communities, a pre-existing orphan community and topic, an independent poll with an imported question and an unrelated link. Simulated archive failure left the original data intact. The first rehearsal exposed a community foreign key dependency. The final migration deletes those communities after dropping proposals.
+ 
+-* Confirm release 1 has shipped and the pre-removal code is out of service. Recheck all schemas, foreign keys, counts, scheduled work and references. Use SQL or migration-local classes. Application scopes hide legacy rows and the former classes no longer exist.
+-* Before removing anything, export the exact data being removed to durable files under `db/`. Include hidden rows, IDs, column names, nulls, and keys for joining column exports back to retained rows. Verify counts and readability, keep the files across deploys, and abort on export failure. Protect the archives as private citizen data. Do not overwrite a good export on a retry. Back up dependent rows and any values to be cleared or changed too.
+-* Archive the six tables `dashboard_administrator_tasks`, `dashboard_executed_actions`, `dashboard_actions`, `proposal_notifications`, `proposal_translations` and `proposals`. Capture the proposal-to-community mapping before dropping its source. Check `links.linkable_type` for dashboard actions and preserve any unrelated records.
+-* The columns ignored in release 1 are `poll_questions.proposal_id`, `map_locations.proposal_id`, `tags.proposals_count` (including the gem's tag class), `users.recommended_proposals`, `users.email_digest`, `users.failed_email_digests_count` and `notifications.emailed_at`. The digest fields were used only for proposal notifications. Check for local uses before dropping anything. Preserve `tags.legislation_proposals_count` and all legislation tables and phases.
+-* Remove the poll question foreign key and the dashboard execution dependencies before their targets. Do not cascade into shared tables. Use short lock timeouts and keep export work out of exclusive lock periods. Keep the ignored columns declarations while release 1 may still run. Release 1 queries `polls.related_type` to hide dashboard polls, so keep the polymorphic columns. Do not turn a dashboard poll into a public poll by simply clearing its owner.
+-* Plan the shared-row cleanup before losing parent IDs. Use exact type matches for `Proposal`, `ProposalNotification` and the removed `Dashboard::` classes. Never match `Legislation::Proposal` by suffix or delete by numeric ID alone. Trace comments and replies, translations, votes, flags, follows, notifications, activities, related content in both directions and scores, taggings and counters, map rows, signature sheets, SDG links and reviews, milestones, progress bars, uploads and attachments, polls and their children, and proposal-only communities and topics. Preserve shared files and independent polls and investments. Handle the data needed to safely retire the temporary filters before release 3 runs alongside release 2.
+-* Read-only inventory on 12 December found 12 proposals, 12 translations, 3 proposal notifications, 3 dashboard actions, 2 executions and 1 task. There were also 13 direct comments, 55 direct votes, 12 follows, 18 taggings, 2 map locations, a dashboard poll with a question, a community topic with a comment, and indirect references including comment votes, flags, notifications and activity. This is a starting point, not a complete manifest.
++A first development probe timed out waiting for a cached schema lookup. Repeated the check twice on copies with uncached queries and a separate migration process. Both times the same Rails connection read 13 models before, during and after migration. These were local checks without production load. Post-migration read-only requests returned 200 for home, debates, polls, budgets, legislation processes and help, and 404 for proposals and dashboard. The read-only check skipped visit tracking and initialized missing feeds in memory.
+ 
+ ## Release 3 checklist
+ 
+-Confirm the database changes shipped, verify the archives, then finish any remaining backed-up data cleanup while release 2 serves. Check old settings, widget feeds, web sections and banner associations, custom content, recipient segments, translation overrides, counters and queued jobs. Remove obsolete compatibility code only once the corresponding data is gone and no running version needs it. Keep permanent restrictions on retired endpoints. Run the full suite, English i18n checks and mixed-content checks again, verify legislation and other participation features, and update this log with actual deployment and archive details.
++Confirm the database changes shipped, verify the archives, then finish any remaining backed-up data cleanup while release 2 serves. The public database still had proposal settings and a proposals web section. It had no proposals widget feed or associated banner sections. Preserve the three legislation settings listed above. Recheck before making changes and archive any data changed in this step. Check old settings, widget feeds, web sections and banner associations, custom content, recipient segments, translation overrides, counters and queued jobs. Remove obsolete compatibility code only once the corresponding data is gone and no running version needs it. Keep permanent restrictions on retired endpoints. Run the full suite, English i18n checks and mixed-content checks again, verify legislation and other participation features, and update this log with actual deployment and archive details.
