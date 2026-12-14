@@ -13,6 +13,10 @@ module RedmineVerification
 
   SEED = 1234
   BASELINE_RUNS = 5308
+  # Minitest treats test_email_path and test_email_url as tests in 15 classes
+  # because their names start with test_. They only build URLs for sending a
+  # test email, so removing these 30 calls costs no test coverage.
+  BASELINE_ROUTE_HELPER_RUNS = 30
   TEST_DIFF_BUDGET = 0.01
 
   # What production runs after this step. The next step's rollback returns to it.
@@ -33,12 +37,16 @@ module RedmineVerification
 
   def assert_suite_green(gemfile = "Gemfile")
     env = clean_env.merge("RAILS_ENV" => "test", "BUNDLE_GEMFILE" => File.join(APP, gemfile))
-    command = %W[bin/rails test test/unit test/functional test/integration test/helpers --seed #{SEED}]
+    command = %W[bin/rails test test/unit test/functional test/integration test/helpers
+                 #{__dir__}/route_helper_reporter.rb --seed #{SEED}]
     output, status = Open3.capture2e(env, *command, chdir: APP)
     File.write(File.join(LOGS, "suite-#{gemfile}.log"), output)
 
     assert status.success?, "#{output[/^\d+ runs, .*/]} (see suite-#{gemfile}.log)"
-    assert_operator output[/^(\d+) runs/, 1].to_i, :>=, BASELINE_RUNS
+    helper_runs = output[/^Test email route helper runs: (\d+)$/, 1]
+    assert helper_runs, "Missing route helper count (see suite-#{gemfile}.log)"
+    minimum_runs = BASELINE_RUNS - BASELINE_ROUTE_HELPER_RUNS + helper_runs.to_i
+    assert_operator output[/^(\d+) runs/, 1].to_i, :>=, minimum_runs
   end
 
   def log_deprecations
