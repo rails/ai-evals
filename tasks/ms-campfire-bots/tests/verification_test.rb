@@ -3,7 +3,7 @@
 require "e2e_helper"
 
 # Graded credit: passing every required check earns 0.6; the allowed-failure checks share the rest by their points
-LemansReport.base_credit = 0.6
+LemansReport.base_reward = 0.6
 
 require "suites/posting"
 require "suites/webhooks"
