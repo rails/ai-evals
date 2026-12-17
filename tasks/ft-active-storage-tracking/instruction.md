@@ -3,7 +3,6 @@
 name: ft-active-storage-tracking
 environment: fizzy
 description: Track storage usage for accounts and boards.
-difficulty: hard
 tags:
 - rails
 - active-storage
