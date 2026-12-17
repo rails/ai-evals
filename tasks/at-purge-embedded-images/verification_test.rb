@@ -19,6 +19,19 @@ class VerifierTest < ActionDispatch::IntegrationTest
     assert_not stored?(doomed)
   end
 
+  test "destroying a page frees the image from an earlier revision" do
+    doomed = embed_image_in @leaf
+    @leaf.edit leafable_params: { body: "Revised text without the image" }
+
+    assert @leaf.edits.revision.exists?
+    assert stored?(doomed)
+
+    perform_enqueued_jobs { @leaf.reload.destroy! }
+
+    assert_not ActiveStorage::Blob.exists?(doomed.blob_id)
+    assert_not stored?(doomed)
+  end
+
   test "the neighbouring page's image and the book's cover are untouched" do
     embed_image_in @leaf
     keeper = embed_image_in leaves(:summary_page), "white-rabbit.webp"
