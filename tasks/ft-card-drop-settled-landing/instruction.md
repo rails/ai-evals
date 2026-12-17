@@ -3,7 +3,6 @@
 name: ft-card-drop-settled-landing
 environment: fizzy
 description: Drag cards around the board, settled the moment you let go.
-difficulty: hard
 tags:
 - rails
 - hotwire

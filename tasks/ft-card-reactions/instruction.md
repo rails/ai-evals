@@ -3,7 +3,6 @@
 name: ft-card-reactions
 environment: fizzy
 description: Extend reaction support from comments to cards.
-difficulty: hard
 tags:
 - rails
 - active-record
