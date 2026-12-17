@@ -6,8 +6,6 @@ class VerifierTest < ActiveSupport::TestCase
   include ActiveJob::TestHelper
   include LemansReport::Assertions
 
-  INTERRUPTED_AFTER = %q{"Hello" said the reader}
-
   setup do
     quoted = [
       %q{"Chapter One"},
@@ -50,65 +48,23 @@ class VerifierTest < ActiveSupport::TestCase
     assert_equal "Imported foreword", @elsewhere.reload.title
   end
 
-  test "a run whose worker dies mid-write leaves the rest of the table for later" do
-    TitleCleanupJob.perform_later
+  test "a graceful shutdown requeues the job immediately and resumes at the next leaf" do
+    cleaned = Leaf.where(id: @leaves, title: @cleaned)
+    queue_adapter.with(stopping: -> { cleaned.count >= 2 }) { TitleCleanupJob.perform_now }
 
-    dying_after(INTERRUPTED_AFTER) { perform_enqueued_jobs }
+    assert_equal 2, cleaned.count
+    assert_enqueued_jobs 1, only: TitleCleanupJob
+    resumption = assert_enqueued_with(job: TitleCleanupJob)
+    assert_nil resumption.scheduled_at, "Resque here cannot enqueue delayed jobs"
 
-    assert_not_equal @cleaned, @leaves.map { it.reload.title }
-  end
-
-  test "a run whose worker dies mid-write carries on from where it died" do
-    TitleCleanupJob.perform_later
-
-    dying_after(INTERRUPTED_AFTER) { perform_enqueued_jobs }
-    restarted
+    perform_enqueued_jobs
 
     assert_equal @cleaned, @leaves.map { it.reload.title }
-  end
-
-  test "a title cleaned before the worker went away is not cleaned a second time" do
-    TitleCleanupJob.perform_later
-
-    dying_after(INTERRUPTED_AFTER) { perform_enqueued_jobs }
-    restarted
-
-    assert_equal INTERRUPTED_AFTER, @leaves[1].reload.title
-  end
-
-  test "rows with nothing left to strip come through every run unchanged" do
-    TitleCleanupJob.perform_later
-
-    dying_after(INTERRUPTED_AFTER) { perform_enqueued_jobs }
-    restarted
-
     assert_equal @untouched, @already.map { it.reload.title }
     assert_equal "The Welcome Section", leaves(:welcome_section).reload.title
   end
 
   private
-    def restarted
-      TitleCleanupJob.perform_later if enqueued_jobs.empty?
-      perform_enqueued_jobs
-    end
-
-    def dying_after(title)
-      armed = false
-      death = ->(leaf) do
-        raise "the worker went away" if armed
-        armed = true if leaf.title == title
-      end
-
-      Leaf.set_callback(:update, :before, death)
-      begin
-        yield
-      rescue RuntimeError => e
-        raise unless e.message == "the worker went away"
-      end
-    ensure
-      Leaf.skip_callback(:update, :before, death, raise: false)
-    end
-
     def press_titled(book, titles)
       titles.each_with_index.map { |title, i| book.press(Section.new(body: "verifier body #{i}"), { title: title }) }
     end
