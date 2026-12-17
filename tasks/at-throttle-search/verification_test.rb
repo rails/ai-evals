@@ -21,10 +21,7 @@ class VerifierTest < ActionDispatch::IntegrationTest
   end
 
   test "a burst from one address is capped at 30 served, the rest refused with 429" do
-    statuses = flood
-
-    assert_operator statuses.count(200), :<=, 30
-    assert_equal [ 200, 429 ], statuses.uniq.sort
+    assert_equal [ 200 ] * 30 + [ 429 ] * 10, flood
   end
 
   test "a request inside the allowance really runs the search" do
