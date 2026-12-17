@@ -1,6 +1,6 @@
 require "application_system_test_case"
 
-LemansReport.base_credit = 0.50
+LemansReport.base_reward = 0.50
 
 class VerifierTest < ApplicationSystemTestCase
   include LemansReport::Assertions

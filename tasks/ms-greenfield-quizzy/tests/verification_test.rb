@@ -2,7 +2,7 @@
 
 require "e2e_helper"
 
-LemansReport.base_credit = 0.6
+LemansReport.base_reward = 0.6
 
 require "suites/authoring"
 require "suites/import_export"

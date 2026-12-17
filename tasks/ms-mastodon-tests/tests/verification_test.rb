@@ -4,7 +4,7 @@ require "minitest/autorun"
 require "mastodon_verification"
 
 # Configure credits
-LemansReport.base_credit = 0.75
+LemansReport.base_reward = 0.75
 
 class SuiteSpeedupTest < Minitest::Test
   include MastodonVerification

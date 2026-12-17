@@ -1,7 +1,7 @@
 require "test_helper"
 
 # Required checks establish the basic feature; additional behavior earns weighted credit.
-LemansReport.base_credit = 0.70
+LemansReport.base_reward = 0.70
 
 class VerifierTest < ActiveSupport::TestCase
   include LemansReport::Assertions

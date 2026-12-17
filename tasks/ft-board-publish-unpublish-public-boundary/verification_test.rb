@@ -1,6 +1,6 @@
 require "test_helper"
 
-LemansReport.base_credit = 0.50
+LemansReport.base_reward = 0.50
 
 class VerifierTest < ActionDispatch::IntegrationTest
   include LemansReport::Assertions
