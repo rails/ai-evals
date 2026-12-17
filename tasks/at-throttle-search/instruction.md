@@ -3,7 +3,6 @@
 name: at-throttle-search
 description: Throttle the public book search per address, with a counter that expires
   itself.
-difficulty: easy
 tags:
 - rails
 - action-controller

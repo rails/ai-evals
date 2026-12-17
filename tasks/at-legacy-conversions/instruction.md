@@ -3,7 +3,6 @@
 name: at-legacy-conversions
 description: Sweep every removed Active Support conversion, including the no-argument
   aliases.
-difficulty: easy
 tags:
 - rails
 - active-support

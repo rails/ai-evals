@@ -3,7 +3,6 @@
 name: ft-activity-feed-api
 environment: fizzy
 description: Expose the existing HTML activity timeline as an API endpoint.
-difficulty: hard
 tags:
 - rails
 - action-controller

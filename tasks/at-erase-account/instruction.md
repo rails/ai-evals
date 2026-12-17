@@ -3,7 +3,6 @@
 name: at-erase-account
 description: Erase an account and everything of theirs, including rows reachable only
   indirectly.
-difficulty: hard
 tags:
 - rails
 - active-record

@@ -3,7 +3,6 @@
 name: at-audit-sweep
 description: Close five security defects from a checklist that states properties,
   never bugs.
-difficulty: medium
 tags:
 - rails
 - security

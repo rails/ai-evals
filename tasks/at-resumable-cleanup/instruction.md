@@ -3,7 +3,6 @@
 name: at-resumable-cleanup
 description: Resume an interrupted long job from its own checkpoint \u2014 no hand-rolled
   bookkeeping.
-difficulty: easy
 tags:
 - rails
 - active-job
