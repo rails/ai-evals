@@ -1,7 +1,7 @@
 require "test_helper"
 require "kamal"
 
-LemansReport.base_credit = 0.85
+LemansReport.base_reward = 0.85
 
 class VerifierTest < ActiveSupport::TestCase
   include LemansReport::Assertions

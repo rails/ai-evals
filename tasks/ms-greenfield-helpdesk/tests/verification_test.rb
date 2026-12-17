@@ -2,7 +2,7 @@
 
 require_relative "test_helper"
 
-LemansReport.base_credit = 0.15
+LemansReport.base_reward = 0.15
 
 # Required tests, accumulated across the eight steps.
 require_relative "core/account_test"

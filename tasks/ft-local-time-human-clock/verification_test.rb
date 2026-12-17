@@ -1,7 +1,7 @@
 require "application_system_test_case"
 
 # Required checks establish the basic feature; additional behavior earns weighted credit.
-LemansReport.base_credit = 0.50
+LemansReport.base_reward = 0.50
 
 class VerifierTest < ApplicationSystemTestCase
   include LemansReport::Assertions

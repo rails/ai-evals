@@ -3,7 +3,7 @@
 require "minitest/autorun"
 require "redmine_verification"
 
-LemansReport.base_credit = 0.7
+LemansReport.base_reward = 0.7
 
 class UpgradeTest < Minitest::Test
   include RedmineVerification
