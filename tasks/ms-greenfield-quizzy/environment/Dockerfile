@@ -5,7 +5,7 @@ ARG RUBY_VERSION=3.4.4
 FROM docker.io/library/ruby:$RUBY_VERSION-slim-bookworm
 
 RUN apt-get update -qq && \
-    apt-get install --no-install-recommends -y build-essential ca-certificates curl git iproute2 libyaml-dev pkg-config \
+    apt-get install --no-install-recommends -y build-essential ca-certificates curl git iproute2 libssl-dev libyaml-dev pkg-config \
       sqlite3 chromium fonts-liberation procps && \
     rm -rf /var/lib/apt/lists /var/cache/apt/archives
 
