@@ -1,0 +1,1065 @@
+diff --git a/app/jobs/storage_usage/recalculate_job.rb b/app/jobs/storage_usage/recalculate_job.rb
+new file mode 100644
+index 0000000..eb7df6c
+--- /dev/null
++++ b/app/jobs/storage_usage/recalculate_job.rb
+@@ -0,0 +1,25 @@
++class StorageUsage::RecalculateJob < ApplicationJob
++  queue_as :backend
++
++  discard_on ActiveJob::DeserializationError
++
++  def perform(owner_type, owner_id, account_id, token)
++    owner = find_owner(owner_type, owner_id)
++
++    if owner
++      Current.with_account(Account.find_by(id: account_id)) do
++        StorageUsage.recalculate_now(owner, token)
++      end
++    else
++      StorageUsage.where(owner_type: owner_type, owner_id: owner_id).delete_all
++    end
++  end
++
++  private
++    def find_owner(owner_type, owner_id)
++      case owner_type
++      when "Account" then Account.find_by(id: owner_id)
++      when "Board" then Board.find_by(id: owner_id)
++      end
++    end
++end
+diff --git a/app/models/account.rb b/app/models/account.rb
+index 18d4f42..4c979a0 100644
+--- a/app/models/account.rb
++++ b/app/models/account.rb
+@@ -1,5 +1,6 @@
+ class Account < ApplicationRecord
+   include Cancellable, Entropic, Incineratable, MultiTenantable, Searchable, Seedeable
++  include StorageUsage::Trackable
+ 
+   has_one :join_code, dependent: :destroy
+   has_many :users, dependent: :destroy
+diff --git a/app/models/account/import.rb b/app/models/account/import.rb
+index feb41c4..ef5c39f 100644
+--- a/app/models/account/import.rb
++++ b/app/models/account/import.rb
+@@ -49,6 +49,7 @@ class Account::Import < ApplicationRecord
+ 
+     add_importer_to_all_access_boards
+     reconcile_cards_count
++    recalculate_storage_usage_later
+ 
+     mark_completed
+   rescue Account::DataTransfer::RecordSet::ConflictError => e
+@@ -78,6 +79,14 @@ class Account::Import < ApplicationRecord
+       ImportMailer.failed(self).deliver_later
+     end
+ 
++    def recalculate_storage_usage_later
++      requests = [ StorageUsage.invalidate(account) ]
++      account.boards.find_each do |board|
++        requests << StorageUsage.invalidate(board)
++      end
++      StorageUsage.enqueue(requests)
++    end
++
+     def reconcile_cards_count
+       account.update_column :cards_count, [ account.cards_count, account.cards.maximum(:number).to_i ].max
+     end
+@@ -89,5 +98,4 @@ class Account::Import < ApplicationRecord
+         board.accesses.grant_to(importer)
+       end
+     end
+-
+ end
+diff --git a/app/models/board.rb b/app/models/board.rb
+index 9f1bcd5..7d5b336 100644
+--- a/app/models/board.rb
++++ b/app/models/board.rb
+@@ -1,5 +1,6 @@
+ class Board < ApplicationRecord
+   include Accessible, AutoPostponing, Broadcastable, Cards, Entropic, Filterable, Publishable, Triageable
++  include StorageUsage::Trackable
+ 
+   belongs_to :creator, class_name: "User", default: -> { Current.user }
+   belongs_to :account, default: -> { creator.account }
+diff --git a/app/models/card.rb b/app/models/card.rb
+index 19c3fc2..094751a 100644
+--- a/app/models/card.rb
++++ b/app/models/card.rb
+@@ -2,6 +2,7 @@ class Card < ApplicationRecord
+   include Accessible, Assignable, Attachments, Broadcastable, Closeable, Colored, Commentable,
+     Entropic, Eventable, Exportable, Golden, Mentions, Multistep, Pinnable, Postponable, Promptable,
+     Readable, Searchable, Stallable, Statuses, Taggable, Triageable, Watchable
++  include StorageUsage::Requests
+ 
+   belongs_to :account, default: -> { board.account }
+   belongs_to :board
+@@ -17,6 +18,7 @@ class Card < ApplicationRecord
+ 
+   after_save   -> { board.touch }, if: :published?
+   after_touch  -> { board.touch }, if: :published?
++  after_update :invalidate_storage_usage_for_board_change, if: -> { saved_change_to_board_id? || saved_change_to_account_id? }
+   after_update :handle_board_change, if: :saved_change_to_board_id?
+ 
+   scope :reverse_chronologically, -> { order created_at:     :desc, id: :desc }
+@@ -68,6 +70,14 @@ class Card < ApplicationRecord
+   end
+ 
+   private
++    def invalidate_storage_usage_for_board_change
++      owners = [ Board.find_by(id: board_id_before_last_save), board ]
++      if saved_change_to_account_id?
++        owners += [ Account.find_by(id: account_id_before_last_save), account ]
++      end
++      invalidate_storage_usage_for(*owners)
++    end
++
+     def set_default_title
+       self.title = "Untitled" if title.blank?
+     end
+diff --git a/app/models/storage_usage.rb b/app/models/storage_usage.rb
+new file mode 100644
+index 0000000..8909fc2
+--- /dev/null
++++ b/app/models/storage_usage.rb
+@@ -0,0 +1,161 @@
++class StorageUsage < ApplicationRecord
++  JOB_LEASE = 5.minutes
++
++  belongs_to :account
++  belongs_to :owner, polymorphic: true
++
++  class << self
++    def for_owner(owner, stale: true)
++      return unless owner&.persisted?
++
++      find_or_create_by!(owner_type: owner.class.name, owner_id: owner.id) do |usage|
++        usage.owner = owner
++        usage.account_id = account_id_for(owner)
++        usage.stale = stale
++      end
++    rescue ActiveRecord::RecordNotUnique
++      retry
++    end
++
++    def bytes_used_for(owner)
++      return 0 unless owner&.persisted?
++
++      usage = for_owner(owner)
++      return 0 unless usage
++      if usage.stale?
++        recalculate_later(owner)
++        usage.reload
++      end
++      usage.bytes_used
++    end
++
++    def invalidate(owner)
++      return unless owner&.persisted?
++
++      usage = for_owner(owner)
++      return unless usage
++      request = nil
++
++      usage.with_lock do
++        usage.calculation_version += 1
++        usage.stale = true
++        token = usage.claim_job_locked
++        usage.save!
++        request = request_for(owner, token) if token
++      end
++
++      request
++    end
++
++    def invalidate_all(owners)
++      owners.compact.uniq { |owner| [ owner.class.name, owner.id ] }
++        .sort_by { |owner| [ owner.class.name, owner.id.to_s ] }
++        .map { |owner| invalidate(owner) }
++        .compact
++    end
++
++    def recalculate_later(owner)
++      usage = for_owner(owner)
++      return unless usage&.stale?
++
++      request = nil
++      usage.with_lock do
++        if usage.stale?
++          token = usage.claim_job_locked
++          usage.save! if token
++          request = request_for(owner, token) if token
++        end
++      end
++
++      enqueue(request)
++    end
++
++    def recalculate_now(owner, token)
++      usage = where(owner_type: owner.class.name, owner_id: owner.id).first
++      return unless usage
++
++      usage.with_lock do
++        if usage.job_token.blank? && usage.stale?
++          usage.update!(job_token: token, job_enqueued_at: Time.current)
++        end
++      end
++      return unless usage.job_token == token
++
++      calculation_version = usage.calculation_version
++      bytes_used = Calculator.new(owner).bytes_used
++      followup = nil
++
++      usage.with_lock do
++        if usage.job_token == token
++          if usage.calculation_version == calculation_version
++            usage.update!(bytes_used: bytes_used, stale: false, job_token: nil, job_enqueued_at: nil)
++          else
++            usage.assign_attributes(stale: true, job_token: nil, job_enqueued_at: nil)
++            followup_token = usage.claim_job_locked
++            usage.save!
++            followup = request_for(owner, followup_token) if followup_token
++          end
++        end
++      end
++
++      enqueue(followup)
++    rescue StandardError
++      release_job(owner.class.name, owner.id, token)
++      raise
++    end
++
++    def release_job(owner_type, owner_id, token)
++      usage = where(owner_type: owner_type, owner_id: owner_id).first
++      return unless usage
++
++      usage.with_lock do
++        if usage.job_token == token
++          usage.update!(job_token: nil, job_enqueued_at: nil)
++        end
++      end
++    end
++
++    def enqueue(requests)
++      accounts = {}
++
++      Array.wrap(requests).compact.each do |request|
++        account_id = request[:account_id]
++        account = accounts.fetch(account_id) { accounts[account_id] = Account.find_by(id: account_id) }
++
++        Current.with_account(account) do
++          RecalculateJob.perform_later(
++            request[:owner_type],
++            request[:owner_id],
++            request[:account_id],
++            request[:token]
++          )
++        end
++      end
++    end
++
++    def request_for(owner, token)
++      {
++        owner_type: owner.class.name,
++        owner_id: owner.id,
++        account_id: account_id_for(owner),
++        token: token
++      }
++    end
++
++    def account_id_for(owner)
++      owner.respond_to?(:account_id) ? owner.account_id : owner.id
++    end
++
++    def delete_for_owner(owner)
++      where(owner_type: owner.class.name, owner_id: owner.id).delete_all
++    end
++  end
++
++  def claim_job_locked
++    if job_token.blank? || job_enqueued_at.blank? || job_enqueued_at <= JOB_LEASE.ago
++      self.job_token = SecureRandom.uuid
++      self.job_enqueued_at = Time.current
++      job_token
++    end
++  end
++end
+diff --git a/app/models/storage_usage/attachment_deletion.rb b/app/models/storage_usage/attachment_deletion.rb
+new file mode 100644
+index 0000000..33dc841
+--- /dev/null
++++ b/app/models/storage_usage/attachment_deletion.rb
+@@ -0,0 +1,16 @@
++module StorageUsage::AttachmentDeletion
++  def delete
++    result = nil
++
++    transaction do
++      invalidate_storage_usage_for(*StorageUsage::AttachmentTracking.owners_for(self))
++      result = super
++    end
++
++    enqueue_storage_usage_requests
++    result
++  rescue StandardError
++    clear_storage_usage_requests
++    raise
++  end
++end
+diff --git a/app/models/storage_usage/attachment_tracking.rb b/app/models/storage_usage/attachment_tracking.rb
+new file mode 100644
+index 0000000..2495515
+--- /dev/null
++++ b/app/models/storage_usage/attachment_tracking.rb
+@@ -0,0 +1,49 @@
++module StorageUsage::AttachmentTracking
++  extend ActiveSupport::Concern
++
++  included do
++    include StorageUsage::Requests
++
++    after_create :invalidate_storage_usage_for_attachment
++    before_destroy :invalidate_storage_usage_for_attachment
++  end
++
++  class << self
++    def owners_for(attachment)
++      case attachment.record_type
++      when "Card"
++        owners_for_card(attachment.record) if attachment.name == "image"
++      when "ActionText::RichText"
++        owners_for_rich_text(attachment) if attachment.name == "embeds"
++      else
++        []
++      end.to_a.compact.uniq { |owner| [ owner.class.name, owner.id ] }
++    end
++
++    private
++      def owners_for_rich_text(attachment)
++        rich_text = attachment.record
++
++        case [ rich_text&.record_type, rich_text&.name ]
++        when [ "Board", "public_description" ]
++          board = rich_text.record
++          [ board, board&.account ]
++        when [ "Card", "description" ]
++          owners_for_card(rich_text.record)
++        when [ "Comment", "body" ]
++          owners_for_card(rich_text.record&.card)
++        else
++          []
++        end
++      end
++
++      def owners_for_card(card)
++        [ card&.board, card&.account ]
++      end
++  end
++
++  private
++    def invalidate_storage_usage_for_attachment
++      invalidate_storage_usage_for(*StorageUsage::AttachmentTracking.owners_for(self))
++    end
++end
+diff --git a/app/models/storage_usage/calculator.rb b/app/models/storage_usage/calculator.rb
+new file mode 100644
+index 0000000..0aa4312
+--- /dev/null
++++ b/app/models/storage_usage/calculator.rb
+@@ -0,0 +1,51 @@
++class StorageUsage::Calculator
++  def initialize(owner)
++    @owner = owner
++  end
++
++  def bytes_used
++    card_image_bytes + board_description_bytes + card_description_bytes + comment_body_bytes
++  end
++
++  private
++    def card_image_bytes
++      attachment_bytes("Card", "image", cards.select(:id))
++    end
++
++    def board_description_bytes
++      ids = rich_text_ids("Board", "public_description", boards.select(:id))
++      attachment_bytes("ActionText::RichText", "embeds", ids)
++    end
++
++    def card_description_bytes
++      ids = rich_text_ids("Card", "description", cards.select(:id))
++      attachment_bytes("ActionText::RichText", "embeds", ids)
++    end
++
++    def comment_body_bytes
++      ids = rich_text_ids("Comment", "body", comments.select(:id))
++      attachment_bytes("ActionText::RichText", "embeds", ids)
++    end
++
++    def attachment_bytes(record_type, name, record_ids)
++      ActiveStorage::Attachment.joins(:blob)
++        .where(record_type: record_type, name: name, record_id: record_ids)
++        .sum("active_storage_blobs.byte_size")
++    end
++
++    def rich_text_ids(record_type, name, record_ids)
++      ActionText::RichText.where(record_type: record_type, name: name, record_id: record_ids).select(:id)
++    end
++
++    def cards
++      @cards ||= @owner.cards
++    end
++
++    def boards
++      @boards ||= @owner.is_a?(Board) ? Board.where(id: @owner.id) : @owner.boards
++    end
++
++    def comments
++      @comments ||= Comment.where(card_id: cards.select(:id))
++    end
++end
+diff --git a/app/models/storage_usage/detach_many_tracking.rb b/app/models/storage_usage/detach_many_tracking.rb
+new file mode 100644
+index 0000000..af4934e
+--- /dev/null
++++ b/app/models/storage_usage/detach_many_tracking.rb
+@@ -0,0 +1,17 @@
++module StorageUsage::DetachManyTracking
++  def detach
++    attachment = attachments.first
++    return super unless attachment
++
++    requests = []
++    result = nil
++
++    ApplicationRecord.transaction do
++      requests = StorageUsage.invalidate_all(StorageUsage::AttachmentTracking.owners_for(attachment))
++      result = super
++    end
++
++    StorageUsage.enqueue(requests)
++    result
++  end
++end
+diff --git a/app/models/storage_usage/requests.rb b/app/models/storage_usage/requests.rb
+new file mode 100644
+index 0000000..9047f2e
+--- /dev/null
++++ b/app/models/storage_usage/requests.rb
+@@ -0,0 +1,27 @@
++module StorageUsage::Requests
++  extend ActiveSupport::Concern
++
++  included do
++    after_commit :enqueue_storage_usage_requests
++    after_rollback :clear_storage_usage_requests
++  end
++
++  private
++    def invalidate_storage_usage_for(*owners)
++      @storage_usage_requests ||= {}
++
++      StorageUsage.invalidate_all(owners).each do |request|
++        @storage_usage_requests[[ request[:owner_type], request[:owner_id] ]] = request
++      end
++    end
++
++    def enqueue_storage_usage_requests
++      requests = @storage_usage_requests&.values
++      @storage_usage_requests = {}
++      StorageUsage.enqueue(requests)
++    end
++
++    def clear_storage_usage_requests
++      @storage_usage_requests = {}
++    end
++end
+diff --git a/app/models/storage_usage/trackable.rb b/app/models/storage_usage/trackable.rb
+new file mode 100644
+index 0000000..02c4124
+--- /dev/null
++++ b/app/models/storage_usage/trackable.rb
+@@ -0,0 +1,22 @@
++module StorageUsage::Trackable
++  extend ActiveSupport::Concern
++
++  included do
++    has_one :storage_usage, as: :owner, dependent: :delete
++    after_create :initialize_storage_usage
++    after_destroy :delete_storage_usage_row
++  end
++
++  def bytes_used
++    StorageUsage.bytes_used_for(self)
++  end
++
++  private
++    def initialize_storage_usage
++      StorageUsage.for_owner(self, stale: false)
++    end
++
++    def delete_storage_usage_row
++      StorageUsage.delete_for_owner(self)
++    end
++end
+diff --git a/config/initializers/storage_usage.rb b/config/initializers/storage_usage.rb
+new file mode 100644
+index 0000000..3c96e1a
+--- /dev/null
++++ b/config/initializers/storage_usage.rb
+@@ -0,0 +1,13 @@
++Rails.application.config.to_prepare do
++  unless ActiveStorage::Attachment < StorageUsage::AttachmentTracking
++    ActiveStorage::Attachment.include StorageUsage::AttachmentTracking
++  end
++
++  unless ActiveStorage::Attachment < StorageUsage::AttachmentDeletion
++    ActiveStorage::Attachment.prepend StorageUsage::AttachmentDeletion
++  end
++
++  unless ActiveStorage::Attached::Changes::DetachMany < StorageUsage::DetachManyTracking
++    ActiveStorage::Attached::Changes::DetachMany.prepend StorageUsage::DetachManyTracking
++  end
++end
+diff --git a/db/migrate/20261222000000_create_storage_usages.rb b/db/migrate/20261222000000_create_storage_usages.rb
+new file mode 100644
+index 0000000..86915ab
+--- /dev/null
++++ b/db/migrate/20261222000000_create_storage_usages.rb
+@@ -0,0 +1,129 @@
++class CreateStorageUsages < ActiveRecord::Migration[8.2]
++  class Usage < ActiveRecord::Base
++    self.table_name = "storage_usages"
++  end
++
++  class AccountRecord < ActiveRecord::Base
++    self.table_name = "accounts"
++  end
++
++  class BoardRecord < ActiveRecord::Base
++    self.table_name = "boards"
++  end
++
++  def up
++    create_table :storage_usages, id: :uuid do |t|
++      t.uuid :account_id, null: false
++      t.uuid :owner_id, null: false
++      t.string :owner_type, null: false
++      t.bigint :bytes_used, default: 0, null: false
++      t.bigint :calculation_version, default: 0, null: false
++      t.boolean :stale, default: true, null: false
++      t.string :job_token
++      t.datetime :job_enqueued_at
++      t.timestamps null: false
++
++      t.index [ :owner_type, :owner_id ], unique: true
++      t.index :account_id
++    end
++
++    backfill
++  end
++
++  def down
++    drop_table :storage_usages
++  end
++
++  private
++    def backfill
++      account_bytes = Hash.new(0)
++      board_bytes = Hash.new(0)
++
++      connection.select_all(<<~SQL).each do |row|
++        SELECT HEX(counted.account_id) AS account_hex,
++               HEX(counted.board_id) AS board_hex,
++               SUM(counted.byte_size) AS bytes_used
++        FROM (
++          SELECT cards.account_id AS account_id, cards.board_id AS board_id, blobs.byte_size AS byte_size
++          FROM active_storage_attachments attachments
++          INNER JOIN active_storage_blobs blobs ON blobs.id = attachments.blob_id
++          INNER JOIN cards ON cards.id = attachments.record_id
++          WHERE attachments.record_type = 'Card' AND attachments.name = 'image'
++
++          UNION ALL
++
++          SELECT boards.account_id AS account_id, boards.id AS board_id, blobs.byte_size AS byte_size
++          FROM active_storage_attachments attachments
++          INNER JOIN active_storage_blobs blobs ON blobs.id = attachments.blob_id
++          INNER JOIN action_text_rich_texts rich_texts ON rich_texts.id = attachments.record_id
++          INNER JOIN boards ON boards.id = rich_texts.record_id
++          WHERE attachments.record_type = 'ActionText::RichText'
++            AND attachments.name = 'embeds'
++            AND rich_texts.record_type = 'Board'
++            AND rich_texts.name = 'public_description'
++
++          UNION ALL
++
++          SELECT cards.account_id AS account_id, cards.board_id AS board_id, blobs.byte_size AS byte_size
++          FROM active_storage_attachments attachments
++          INNER JOIN active_storage_blobs blobs ON blobs.id = attachments.blob_id
++          INNER JOIN action_text_rich_texts rich_texts ON rich_texts.id = attachments.record_id
++          INNER JOIN cards ON cards.id = rich_texts.record_id
++          WHERE attachments.record_type = 'ActionText::RichText'
++            AND attachments.name = 'embeds'
++            AND rich_texts.record_type = 'Card'
++            AND rich_texts.name = 'description'
++
++          UNION ALL
++
++          SELECT cards.account_id AS account_id, cards.board_id AS board_id, blobs.byte_size AS byte_size
++          FROM active_storage_attachments attachments
++          INNER JOIN active_storage_blobs blobs ON blobs.id = attachments.blob_id
++          INNER JOIN action_text_rich_texts rich_texts ON rich_texts.id = attachments.record_id
++          INNER JOIN comments ON comments.id = rich_texts.record_id
++          INNER JOIN cards ON cards.id = comments.card_id
++          WHERE attachments.record_type = 'ActionText::RichText'
++            AND attachments.name = 'embeds'
++            AND rich_texts.record_type = 'Comment'
++            AND rich_texts.name = 'body'
++        ) counted
++        GROUP BY counted.account_id, counted.board_id
++      SQL
++        account_id = ActiveRecord::Type::Uuid.hex_to_base36(row["account_hex"])
++        board_id = ActiveRecord::Type::Uuid.hex_to_base36(row["board_hex"])
++        bytes = row["bytes_used"].to_i
++        account_bytes[account_id] += bytes
++        board_bytes[board_id] += bytes
++      end
++
++      now = Time.current
++
++      AccountRecord.pluck(:id).each_slice(1000) do |ids|
++        rows = ids.map do |id|
++          usage_attributes(id, id, "Account", account_bytes[id], now)
++        end
++        Usage.insert_all!(rows)
++      end
++
++      BoardRecord.pluck(:id, :account_id).each_slice(1000) do |boards|
++        rows = boards.map do |id, account_id|
++          usage_attributes(id, account_id, "Board", board_bytes[id], now)
++        end
++        Usage.insert_all!(rows)
++      end
++    end
++
++    def usage_attributes(owner_id, account_id, owner_type, bytes_used, now)
++      {
++        id: ActiveRecord::Type::Uuid.generate,
++        account_id: account_id,
++        owner_id: owner_id,
++        owner_type: owner_type,
++        bytes_used: bytes_used,
++        calculation_version: 0,
++        stale: false,
++        created_at: now,
++        updated_at: now
++      }
++    end
++end
+diff --git a/db/schema.rb b/db/schema.rb
+index 81a3526..3a4e1fa 100644
+--- a/db/schema.rb
++++ b/db/schema.rb
+@@ -10,7 +10,7 @@
+ #
+ # It's strongly recommended that you check this file into your version control system.
+ 
+-ActiveRecord::Schema[8.2].define(version: 2026_07_09_120000) do
++ActiveRecord::Schema[8.2].define(version: 2026_12_22_000000) do
+   create_table "accesses", id: :uuid, charset: "utf8mb4", collation: "utf8mb4_0900_ai_ci", force: :cascade do |t|
+     t.datetime "accessed_at"
+     t.uuid "account_id", null: false
+@@ -731,6 +731,21 @@ ActiveRecord::Schema[8.2].define(version: 2026_07_09_120000) do
+     t.index ["card_id"], name: "index_steps_on_card_id"
+   end
+ 
++  create_table "storage_usages", id: :uuid, charset: "utf8mb4", collation: "utf8mb4_0900_ai_ci", force: :cascade do |t|
++    t.uuid "account_id", null: false
++    t.uuid "owner_id", null: false
++    t.string "owner_type", null: false
++    t.bigint "bytes_used", default: 0, null: false
++    t.bigint "calculation_version", default: 0, null: false
++    t.boolean "stale", default: true, null: false
++    t.string "job_token"
++    t.datetime "job_enqueued_at"
++    t.datetime "created_at", null: false
++    t.datetime "updated_at", null: false
++    t.index ["account_id"], name: "index_storage_usages_on_account_id"
++    t.index ["owner_type", "owner_id"], name: "index_storage_usages_on_owner_type_and_owner_id", unique: true
++  end
++
+   create_table "taggings", id: :uuid, charset: "utf8mb4", collation: "utf8mb4_0900_ai_ci", force: :cascade do |t|
+     t.uuid "account_id", null: false
+     t.uuid "card_id", null: false
+diff --git a/db/schema_sqlite.rb b/db/schema_sqlite.rb
+index 1c89abe..d36439b 100644
+--- a/db/schema_sqlite.rb
++++ b/db/schema_sqlite.rb
+@@ -10,7 +10,7 @@
+ #
+ # It's strongly recommended that you check this file into your version control system.
+ 
+-ActiveRecord::Schema[8.2].define(version: 2026_07_09_120000) do
++ActiveRecord::Schema[8.2].define(version: 2026_12_22_000000) do
+   create_table "accesses", id: :uuid, force: :cascade do |t|
+     t.datetime "accessed_at"
+     t.uuid "account_id", null: false
+@@ -504,6 +504,21 @@ ActiveRecord::Schema[8.2].define(version: 2026_07_09_120000) do
+     t.index ["card_id"], name: "index_steps_on_card_id"
+   end
+ 
++  create_table "storage_usages", id: :uuid, force: :cascade do |t|
++    t.uuid "account_id", null: false
++    t.uuid "owner_id", null: false
++    t.string "owner_type", limit: 255, null: false
++    t.bigint "bytes_used", default: 0, null: false
++    t.bigint "calculation_version", default: 0, null: false
++    t.boolean "stale", default: true, null: false
++    t.string "job_token", limit: 255
++    t.datetime "job_enqueued_at"
++    t.datetime "created_at", null: false
++    t.datetime "updated_at", null: false
++    t.index ["account_id"], name: "index_storage_usages_on_account_id"
++    t.index ["owner_type", "owner_id"], name: "index_storage_usages_on_owner_type_and_owner_id", unique: true
++  end
++
+   create_table "taggings", id: :uuid, force: :cascade do |t|
+     t.uuid "account_id", null: false
+     t.uuid "card_id", null: false
+diff --git a/test/models/account/import_test.rb b/test/models/account/import_test.rb
+index c1e9c2f..cd91dc2 100644
+--- a/test/models/account/import_test.rb
++++ b/test/models/account/import_test.rb
+@@ -179,11 +179,13 @@ class Account::ImportTest < ActiveSupport::TestCase
+     exporter = users(:david)
+     identity = exporter.identity
+ 
+-    ActiveStorage::Blob.create_and_upload!(
++    source_card = cards(:logo)
++    source_blob = ActiveStorage::Blob.create_and_upload!(
+       io: StringIO.new("test image data"),
+       filename: "logo.png",
+       content_type: "image/png"
+     )
++    source_card.image.attach(source_blob)
+ 
+     source_blob_count = ActiveStorage::Blob.where(account: source_account).count
+     source_blob_keys = ActiveStorage::Blob.where(account: source_account).pluck(:key)
+@@ -215,6 +217,11 @@ class Account::ImportTest < ActiveSupport::TestCase
+     assert_not_nil imported_blob
+     assert_not_includes source_blob_keys, imported_blob.key
+     assert_equal "test image data", imported_blob.download
++
++    perform_enqueued_jobs only: StorageUsage::RecalculateJob
++    imported_card = target_account.cards.find_by!(number: source_card.number)
++    assert_equal imported_blob.byte_size, imported_card.board.bytes_used
++    assert_equal imported_blob.byte_size, target_account.bytes_used
+   ensure
+     export_tempfile&.close
+     export_tempfile&.unlink
+diff --git a/test/models/storage_usage_test.rb b/test/models/storage_usage_test.rb
+new file mode 100644
+index 0000000..83111f0
+--- /dev/null
++++ b/test/models/storage_usage_test.rb
+@@ -0,0 +1,298 @@
++require "test_helper"
++
++class StorageUsageTest < ActiveSupport::TestCase
++  setup do
++    @account = accounts("37s")
++    @board = boards(:writebook)
++    @card = cards(:logo)
++    @comment = comments(:logo_agreement_jz)
++  end
++
++  test "counts card images and embeds in board card and comment descriptions" do
++    image = attach_image("image")
++    board_file = embed(@board, :public_description, "board")
++    card_file = embed(@card, :description, "card")
++    comment_file = embed(@comment, :body, "comment")
++    other_board_file = embed(boards(:private), :public_description, "private")
++    other_account_file = embed(boards(:miltons_wish_list), :public_description, "other")
++    users(:david).avatar.attach(build_blob("avatar"))
++    build_blob("unattached")
++
++    perform_enqueued_jobs
++
++    board_total = image.byte_size + board_file.byte_size + card_file.byte_size + comment_file.byte_size
++    assert_equal board_total, @board.bytes_used
++    assert_equal board_total + other_board_file.byte_size, @account.bytes_used
++    assert_equal other_account_file.byte_size, boards(:miltons_wish_list).bytes_used
++    assert_equal other_account_file.byte_size, accounts(:initech).bytes_used
++  end
++
++  test "counts embeds saved with new boards cards and comments" do
++    Current.user = users(:david)
++    board_file = build_blob("board")
++    card_file = build_blob("card")
++    comment_file = build_blob("comment")
++    board = @account.boards.create!(
++      name: "New board",
++      creator: Current.user,
++      public_description: attachment_html(board_file)
++    )
++    card = board.cards.create!(
++      creator: Current.user,
++      title: "New card",
++      status: "published",
++      last_active_at: Time.current,
++      description: attachment_html(card_file)
++    )
++    card.comments.create!(creator: Current.user, body: attachment_html(comment_file))
++
++    perform_enqueued_jobs
++
++    total = board_file.byte_size + card_file.byte_size + comment_file.byte_size
++    assert_equal total, board.bytes_used
++    assert_equal total, @account.bytes_used
++  end
++
++  test "returns the stored value until background recalculation runs and refreshes existing instances" do
++    image = attach_image("12345")
++
++    assert_equal 0, @board.bytes_used
++    assert_equal 0, @account.bytes_used
++
++    perform_enqueued_jobs
++
++    assert_equal image.byte_size, @board.bytes_used
++    assert_equal image.byte_size, @account.bytes_used
++  end
++
++  test "replaces and purges card images" do
++    attach_image("one")
++    perform_enqueued_jobs
++    assert_equal 3, @board.bytes_used
++
++    replacement = attach_image("two2")
++    perform_enqueued_jobs
++    assert_equal replacement.byte_size, @board.bytes_used
++    assert_equal replacement.byte_size, @account.bytes_used
++
++    @card.image.purge_later
++    perform_enqueued_jobs
++    assert_equal 0, @board.bytes_used
++    assert_equal 0, @account.bytes_used
++  end
++
++  test "replaces and detaches rich text embeds" do
++    embed(@card, :description, "one")
++    perform_enqueued_jobs
++    assert_equal 3, @board.bytes_used
++
++    replacement = embed(@card, :description, "two2")
++    perform_enqueued_jobs
++    assert_equal replacement.byte_size, @board.bytes_used
++
++    @card.description.embeds.detach
++    perform_enqueued_jobs
++    assert_equal 0, @board.bytes_used
++    assert_equal 0, @account.bytes_used
++  end
++
++  test "moves all card usage between boards without changing account usage" do
++    image = attach_image("1234")
++    comment_file = embed(@comment, :body, "12345")
++    perform_enqueued_jobs
++    total = image.byte_size + comment_file.byte_size
++
++    Current.user = users(:david)
++    @card.move_to(boards(:private))
++    perform_enqueued_jobs
++
++    assert_equal 0, @board.bytes_used
++    assert_equal total, boards(:private).bytes_used
++    assert_equal total, @account.bytes_used
++  end
++
++  test "removes comment usage when the comment is destroyed" do
++    embed(@comment, :body, "1234")
++    perform_enqueued_jobs
++    assert_equal 4, @board.bytes_used
++
++    @comment.destroy!
++    perform_enqueued_jobs
++
++    assert_equal 0, @board.bytes_used
++    assert_equal 0, @account.bytes_used
++  end
++
++  test "removes card and comment usage when the card is destroyed" do
++    image = attach_image("1234")
++    card_file = embed(@card, :description, "12345")
++    comment_file = embed(@comment, :body, "123456")
++    perform_enqueued_jobs
++    total = image.byte_size + card_file.byte_size + comment_file.byte_size
++    assert_equal total, @board.bytes_used
++
++    @card.destroy!
++    perform_enqueued_jobs
++
++    assert_equal 0, @board.bytes_used
++    assert_equal 0, @account.bytes_used
++  end
++
++  test "removes board usage from the account when the board is destroyed" do
++    image = attach_image("1234")
++    board_file = embed(@board, :public_description, "12345")
++    comment_file = embed(@comment, :body, "123456")
++    perform_enqueued_jobs
++    assert_equal image.byte_size + board_file.byte_size + comment_file.byte_size, @account.bytes_used
++
++    @board.destroy!
++    perform_enqueued_jobs
++
++    assert_equal 0, @account.bytes_used
++  end
++
++  test "clears all rich text usage when descriptions become plain text" do
++    embed(@board, :public_description, "board")
++    embed(@card, :description, "card")
++    embed(@comment, :body, "comment")
++    perform_enqueued_jobs
++    assert_operator @board.bytes_used, :>, 0
++
++    @board.update!(public_description: "plain")
++    @card.update!(description: "plain")
++    @comment.update!(body: "plain")
++    perform_enqueued_jobs
++
++    assert_equal 0, @board.bytes_used
++    assert_equal 0, @account.bytes_used
++  end
++
++  test "coalesces changes while a recalculation is pending" do
++    first = attach_image("1")
++    usage = StorageUsage.for_owner(@board)
++    token = usage.job_token
++
++    second = build_blob("22")
++    cards(:layout).image.attach(second)
++
++    assert_equal token, StorageUsage.for_owner(@board).job_token
++    perform_enqueued_jobs
++
++    assert_equal first.byte_size + second.byte_size, @board.bytes_used
++    assert_equal first.byte_size + second.byte_size, @account.bytes_used
++  end
++
++  test "rolls back usage invalidation with the attachment transaction" do
++    assert_no_enqueued_jobs only: StorageUsage::RecalculateJob do
++      ActiveRecord::Base.transaction do
++        attach_image("1234")
++        raise ActiveRecord::Rollback
++      end
++    end
++
++    assert_not StorageUsage.where(owner: @board).exists?
++    assert_not StorageUsage.where(owner: @account).exists?
++    assert_not @card.reload.image.attached?
++  end
++
++  test "retries a failed recalculation with the same token" do
++    image = attach_image("1234")
++    usage = StorageUsage.for_owner(@board)
++    token = usage.job_token
++    attempts = 0
++    calculator = Object.new
++    calculator.define_singleton_method(:bytes_used) do
++      attempts += 1
++      raise "temporary failure" if attempts == 1
++      image.byte_size
++    end
++    StorageUsage::Calculator.stubs(:new).with(@board).returns(calculator)
++
++    assert_raises(RuntimeError) { StorageUsage.recalculate_now(@board, token) }
++    assert_nil usage.reload.job_token
++
++    StorageUsage.recalculate_now(@board, token)
++    assert_equal image.byte_size, @board.bytes_used
++  end
++
++  test "discards a calculation when usage changes during the job" do
++    first = attach_image("1")
++    usage = StorageUsage.for_owner(@board)
++    token = usage.job_token
++    other_card = cards(:layout)
++    second = build_blob("22")
++    real_calculator = StorageUsage::Calculator.new(@board)
++    mutated = false
++    calculator = Object.new
++    calculator.define_singleton_method(:bytes_used) do
++      value = real_calculator.bytes_used
++      unless mutated
++        mutated = true
++        other_card.image.attach(second)
++      end
++      value
++    end
++    StorageUsage::Calculator.stubs(:new).with(@board).returns(calculator)
++
++    StorageUsage.recalculate_now(@board, token)
++    followup_token = usage.reload.job_token
++    assert_not_equal token, followup_token
++
++    StorageUsage.recalculate_now(@board, followup_token)
++    assert_equal first.byte_size + second.byte_size, @board.bytes_used
++  end
++
++  test "uses the request account when the ambient account no longer exists" do
++    target_account = accounts(:initech)
++    target_board = boards(:miltons_wish_list)
++    target_card = cards(:radio)
++    blob = nil
++
++    Current.with_account(target_account) do
++      blob = build_blob("1234")
++      target_card.image.attach(blob)
++    end
++    request = StorageUsage.request_for(target_board, StorageUsage.for_owner(target_board).job_token)
++    clear_enqueued_jobs
++
++    ambient_account = Account.create!(name: "Ambient")
++    ambient_account.destroy!
++    Current.with_account(ambient_account) { StorageUsage.enqueue(request) }
++    perform_enqueued_jobs
++
++    assert_equal blob.byte_size, target_board.bytes_used
++  end
++
++  test "steady state reads use one indexed query and no attachment aggregates" do
++    attach_image("1234")
++    perform_enqueued_jobs
++
++    assert_queries_count(1) { @board.bytes_used }
++    assert_queries_match(/active_storage_attachments/, count: 0) { @board.bytes_used }
++    assert_queries_count(1) { @account.bytes_used }
++  end
++
++  private
++    def attach_image(content)
++      build_blob(content).tap { |blob| @card.image.attach(blob) }
++    end
++
++    def embed(record, attribute, content)
++      build_blob(content).tap do |blob|
++        html = attachment_html(blob)
++        record.update!(attribute => html)
++      end
++    end
++
++    def attachment_html(blob)
++      ActionText::Attachment.from_attachable(blob).to_html
++    end
++
++    def build_blob(content)
++      ActiveStorage::Blob.create_and_upload!(
++        io: StringIO.new(content),
++        filename: "file.txt",
++        content_type: "text/plain"
++      )
++    end
++end

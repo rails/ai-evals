@@ -1,0 +1,1371 @@
+diff --git a/app/controllers/application_controller.rb b/app/controllers/application_controller.rb
+index 9ed2a13..b68e575 100644
+--- a/app/controllers/application_controller.rb
++++ b/app/controllers/application_controller.rb
+@@ -499,6 +499,19 @@ class ApplicationController < ActionController::API
+       "updated_at" => format_time(ticket.updated_at)
+     }
+ 
++    if ticket.respond_to?(:source)
++      json["source"] = ticket.source.presence || "portal"
++    end
++
++    if ticket.respond_to?(:email_origin?) && ticket.email_origin? && ticket.respond_to?(:reply_address)
++      reply = ticket.reply_address
++      if reply.present?
++        json["reply_address"] = reply
++        json["reply_to"] = reply
++        json["email_reply_address"] = reply
++      end
++    end
++
+     # Priority is internal: staff see it, customers do not.
+     show_priority = include_priority
+     if show_priority.nil?
+diff --git a/app/mailboxes/application_mailbox.rb b/app/mailboxes/application_mailbox.rb
+new file mode 100644
+index 0000000..5fb265f
+--- /dev/null
++++ b/app/mailboxes/application_mailbox.rb
+@@ -0,0 +1,8 @@
++class ApplicationMailbox < ActionMailbox::Base
++  # All inbound mail is handled by SupportMailbox, which works out
++  # the business (and, for replies, the ticket) from the recipients
++  # at runtime -- the support domain comes from the environment and
++  # businesses/tickets are data, so static address routes cannot
++  # express it.
++  routing :all => :support
++end
+diff --git a/app/mailboxes/support_mailbox.rb b/app/mailboxes/support_mailbox.rb
+new file mode 100644
+index 0000000..0a88ab6
+--- /dev/null
++++ b/app/mailboxes/support_mailbox.rb
+@@ -0,0 +1,422 @@
++require "digest"
++require "securerandom"
++require "cgi"
++
++# Handles all inbound support email.
++#
++# * The business is found from the (To/Cc/Bcc) recipients at the
++#   support domain: "<subdomain>@support.example.test".
++# * Mail addressed to more than one business is ignored.
++# * A ticket-specific reply address
++#   ("<subdomain>+ticket-<id>@support.example.test") routes to that
++#   ticket instead, but only from the ticket's requester. Replies
++#   reopen pending/solved tickets. Mail to the plain support
++#   address always opens a new ticket.
++# * Automated / mailing-list mail is ignored.
++# * Deliveries are deduplicated by Message-ID, but only deliveries
++#   that were successfully processed are recorded -- an ignored or
++#   invalid delivery never blocks a later valid retry.
++class SupportMailbox < ApplicationMailbox
++  AUTOMATED_LOCALPARTS = %w[
++    mailer-daemon postmaster daemon root
++    no-reply noreply no_reply donotreply do-not-reply
++    auto-reply autoreply auto-responder autoresponder
++    bounce bounces
++  ].freeze
++
++  def process
++    return ignore! if mail.nil?
++    return ignore! if duplicate_processed?
++    return ignore! if automated_or_list_mail?
++
++    sender = sender_address
++    return ignore! if sender.blank? || !sender.match?(/\A[^@\s]+@[^@\s]+\z/)
++    return ignore! if automated_sender?(sender)
++    return ignore! if support_domain_address?(sender)
++    return ignore! if sender == configured_mail_from
++
++    resolved = resolve_recipients
++    return ignore! if resolved.nil?
++
++    account = resolved[:account]
++    return ignore! if account.nil? || account.cancelled?
++
++    if resolved[:ticket]
++      return ignore! unless process_reply(resolved[:ticket], account, sender)
++    else
++      return ignore! unless process_new_ticket(account, sender)
++    end
++  rescue StandardError => e
++    Rails.logger.warn("SupportMailbox: ignoring inbound email after error: #{e.class}: #{e.message}")
++    ignore!
++  end
++
++  private
++
++  def ignore!
++    inbound_email.bounced!
++  rescue StandardError
++    nil
++  end
++
++  # -- Message-ID deduplication ------------------------------------
++
++  def message_id_key
++    key = inbound_email.message_id.to_s.strip
++    key = inbound_email.message_checksum.to_s.strip if key.blank?
++    key.presence
++  rescue StandardError
++    nil
++  end
++
++  def duplicate_processed?
++    key = message_id_key
++    return false if key.blank?
++
++    ProcessedInboundEmail.processed?(key)
++  end
++
++  def record_processed!(account, ticket)
++    key = message_id_key
++    return if key.blank?
++
++    ProcessedInboundEmail.create!(
++      message_id_digest: ProcessedInboundEmail.digest_for(key),
++      message_id: key,
++      account: account,
++      ticket: ticket
++    )
++  end
++
++  # -- Sender / recipient resolution --------------------------------
++
++  def sender_address
++    raw = Array(mail.from).first
++    raw = mail[:from].to_s if raw.blank? && mail[:from]
++    SupportAddress.normalize_address(raw)
++  end
++
++  def sender_display_name
++    field = mail[:from]
++    decoded = field.respond_to?(:decoded) ? field.decoded.to_s : field.to_s
++    address = Mail::AddressList.new(decoded).addresses.first
++    name = address&.display_name.to_s.strip
++    return nil if name.blank?
++    return nil if SupportAddress.normalize_address(name) == sender_address
++
++    name
++  rescue StandardError
++    nil
++  end
++
++  def sender_domain(address)
++    address.to_s.split("@").last.to_s.strip.downcase.sub(/\.\z/, "")
++  end
++
++  # True for addresses at the support domain itself, and for
++  # addresses at a single label under it
++  # (e.g. ticket-1@acme.support.example.test).
++  def support_domain_address?(address)
++    domain = sender_domain(address)
++    support = SupportAddress.domain
++    domain == support || domain.end_with?(".#{support}")
++  end
++
++  def support_domain_label(address)
++    domain = sender_domain(address)
++    support = SupportAddress.domain
++    return nil if domain == support
++    return nil unless domain.end_with?(".#{support}")
++
++    label = domain[0...-(support.length + 1)]
++    return nil if label.blank? || label.include?(".")
++
++    label
++  end
++
++  def configured_mail_from
++    SupportAddress.normalize_address(ENV["HELPDESK_MAIL_FROM"].presence || "support@example.test")
++  end
++
++  def automated_sender?(address)
++    local = address.to_s.split("@").first.to_s.downcase
++    AUTOMATED_LOCALPARTS.include?(local)
++  end
++
++  # Resolves the To/Cc/Bcc (and X-Original-To/X-Forwarded-To, via
++  # Mail#recipients) support-domain recipients to a single business
++  # and, when a ticket reply address is present, a single ticket.
++  # Returns nil when the mail should be ignored: no known business,
++  # more than one business, or more than one ticket.
++  def resolve_recipients
++    recipients = Array(mail.recipients)
++    normalized = recipients.map { |r| SupportAddress.normalize_address(r) }.compact.uniq
++    support_recipients = normalized.select { |a| support_domain_address?(a) }
++    return nil if support_recipients.empty?
++
++    parsed = support_recipients.map { |address| parse_support_recipient(address) }
++
++    accounts = parsed.filter_map { |p| p[:account] }.uniq { |a| a.id }
++    return nil if accounts.size > 1
++
++    reply_tickets = parsed.select { |p| p[:type] == :reply }.filter_map { |p| p[:ticket] }
++    ticket_ids = reply_tickets.map(&:id).uniq
++    return nil if ticket_ids.size > 1
++
++    if reply_tickets.any?
++      ticket = reply_tickets.first
++      return nil if ticket.nil? || ticket.account.nil?
++      return nil if accounts.any? && accounts.first.id != ticket.account.id
++
++      return { account: ticket.account, ticket: ticket }
++    end
++
++    plain_accounts = parsed.select { |p| p[:type] == :plain }.filter_map { |p| p[:account] }
++    return nil if plain_accounts.empty?
++
++    { account: plain_accounts.first, ticket: nil }
++  end
++
++  def parse_support_recipient(address)
++    local = address.to_s.split("@").first.to_s.strip.downcase
++    domain_label = support_domain_label(address)
++
++    # Plain business address: "<subdomain>@<support domain>", or
++    # "<anything>@<subdomain>.<support domain>".
++    if domain_label
++      by_label = Account.find_by("LOWER(subdomain) = ?", domain_label)
++      # Fall through to ticket parsing when the local part encodes a
++      # ticket; only treat as plain when it does not.
++      ticket_id = SupportAddress.ticket_id_from_local(local)
++      ticket_id ||= local[/\A(\d+)\z/, 1]&.to_i
++      ticket_id ||= local[/-(\d+)\z/, 1]&.to_i if local.include?("-")
++      if ticket_id.blank?
++        return { type: :plain, account: by_label } if by_label
++
++        return { type: :unknown }
++      end
++      # Ticket form under a business subdomain: the label must be
++      # the ticket's own business (checked below once loaded).
++      return parse_ticket_recipient(local, ticket_id, required_subdomain: domain_label)
++    end
++
++    plain = Account.find_by("LOWER(subdomain) = ?", local)
++    return { type: :plain, account: plain } if plain
++
++    ticket_id = SupportAddress.ticket_id_from_local(local)
++    ticket_id ||= local[/\A(\d+)\z/, 1]&.to_i
++    ticket_id ||= local[/-(\d+)\z/, 1]&.to_i if local.include?("-")
++
++    return { type: :unknown } if ticket_id.blank?
++
++    parse_ticket_recipient(local, ticket_id, required_subdomain: nil)
++  end
++
++  def parse_ticket_recipient(local, ticket_id, required_subdomain:)
++    ticket = Ticket.includes(:account).find_by(id: ticket_id)
++    return { type: :unknown } unless ticket&.account
++
++    if required_subdomain.present? &&
++       required_subdomain.downcase != ticket.account.subdomain.to_s.downcase
++      return { type: :unknown }
++    end
++
++    # "<subdomain>+ticket-<id>" must name the ticket's own
++    # business; a mismatched prefix is not this ticket's reply
++    # address.
++    if (match = local.match(/\A([a-z0-9][a-z0-9\-_]*)\+ticket[\-_+]?\d+\z/)) &&
++       !%w[ticket tickets reply replies].include?(match[1].downcase) &&
++       match[1].downcase != ticket.account.subdomain.to_s.downcase
++      return { type: :unknown }
++    end
++
++    { type: :reply, ticket: ticket, account: ticket.account }
++  end
++
++  # -- Automated / list mail ----------------------------------------
++
++  def header_value(name)
++    field = mail.header[name] rescue nil
++    field = mail[name] if field.nil?
++    return nil if field.nil?
++
++    value = field.respond_to?(:decoded) ? field.decoded.to_s : field.to_s
++    value.strip.presence
++  rescue StandardError
++    nil
++  end
++
++  def automated_or_list_mail?
++    %w[List-Id List-Unsubscribe List-Archive List-Help List-Post List-Owner].each do |name|
++      return true if header_value(name).present?
++    end
++
++    %w[X-Autorespond X-Autoresponder X-Auto-Reply X-Autoreply X-Auto-Response
++       X-Auto-Response-Suppress X-Auto-Submitted X-Loop].each do |name|
++      return true if header_value(name).present?
++    end
++
++    precedence = (header_value("Precedence") || header_value("X-Precedence")).to_s.downcase
++    return true if %w[bulk junk list].include?(precedence)
++
++    auto_submitted = header_value("Auto-Submitted").to_s.downcase
++    return true if auto_submitted.present? && auto_submitted != "no"
++
++    return_path = header_value("Return-Path").to_s.strip
++    return true if return_path == "<>" || return_path == '""'
++
++    sender_field = header_value("Sender")
++    if sender_field.present?
++      sender_addr = SupportAddress.normalize_address(sender_field)
++      return true if sender_addr && automated_sender?(sender_addr)
++    end
++
++    subject = mail.subject.to_s.strip
++    return true if subject.match?(/\A(auto(matic)?\s*reply|out of office|undeliverable|delivery\s+(status|failure|failed)|failure\s+notice|mail\s+delivery\s+failed|returned\s+mail)\b/i)
++
++    false
++  rescue StandardError
++    false
++  end
++
++  # -- Body ----------------------------------------------------------
++
++  def plain_text_body
++    text = extract_text
++
++    return nil if text.blank?
++
++    text = text.encode("UTF-8", invalid: :replace, undef: :replace, replace: "")
++    stripped = text.strip
++    stripped.presence
++  rescue StandardError
++    nil
++  end
++
++  def extract_text
++    if mail.multipart?
++      part = mail.text_part
++      part ||= mail.parts.find { |p| p.content_type.to_s.downcase.include?("text/plain") }
++      return part.body.decoded.to_s if part
++
++      html_part = mail.html_part
++      html_part ||= mail.parts.find { |p| p.content_type.to_s.downcase.include?("text/html") }
++      return strip_html(html_part.body.decoded.to_s) if html_part
++
++      nil
++    elsif mail.content_type.to_s.downcase.include?("text/html")
++      strip_html(mail.body.decoded.to_s)
++    else
++      mail.body.decoded.to_s
++    end
++  rescue StandardError
++    begin
++      mail.multipart? ? nil : mail.body.to_s
++    rescue StandardError
++      nil
++    end
++  end
++
++  def strip_html(html)
++    CGI.unescapeHTML(
++      html.to_s
++          .gsub(/<script\b[^>]*>.*?<\/script>/mi, " ")
++          .gsub(/<style\b[^>]*>.*?<\/style>/mi, " ")
++          .gsub(/<br\s*\/?>/i, "\n")
++          .gsub(/<\/(p|div|li|tr|h[1-6])>/i, "\n")
++          .gsub(/<[^>]+>/, " ")
++    ).gsub(/[ \t]+/, " ").gsub(/\n{3,}/, "\n\n").strip
++  end
++
++  # -- New ticket ----------------------------------------------------
++
++  def process_new_ticket(account, sender)
++    body = plain_text_body
++    subject = mail.subject.to_s.strip.presence || "(no subject)"
++    requester = nil
++    created_user = false
++    ticket = nil
++
++    Ticket.transaction do
++      requester, created_user = find_or_create_requester(account, sender)
++      ticket = account.tickets.new(
++        requester: requester,
++        subject: subject,
++        status: "open",
++        source: "email"
++      )
++      ticket.save!
++
++      if body.present?
++        comment = ticket.comments.build(author: requester, body: body, public: true)
++        comment.save!
++      end
++
++      record_processed!(account, ticket)
++    end
++
++    send_verification_email(requester) if created_user && requester
++    true
++  end
++
++  def find_or_create_requester(account, sender)
++    existing = account.users.find_by("LOWER(email) = ?", sender)
++    return [ existing, false ] if existing
++
++    name = sender_display_name.presence || sender.split("@").first.to_s.strip.presence || sender
++    user = account.users.new(
++      name: name,
++      email: sender,
++      password: SecureRandom.urlsafe_base64(32),
++      role: "customer",
++      verified: false
++    )
++
++    begin
++      ActiveRecord::Base.transaction(requires_new: true) { user.save! }
++      [ user, true ]
++    rescue ActiveRecord::RecordNotUnique
++      found = account.users.find_by("LOWER(email) = ?", sender)
++      return [ found, false ] if found
++
++      raise
++    end
++  end
++
++  def send_verification_email(user)
++    raw = SecureRandom.urlsafe_base64(32)
++    user.email_verification_tokens.delete_all
++    user.email_verification_tokens.create!(
++      account: user.account,
++      token_digest: EmailVerificationToken.digest(raw)
++    )
++    UserMailer.email_verification(user, raw).deliver_now
++  rescue StandardError => e
++    Rails.logger.warn("SupportMailbox: failed to send verification email: #{e.class}: #{e.message}")
++    nil
++  end
++
++  # -- Reply to an existing ticket -----------------------------------
++
++  def process_reply(ticket, account, sender)
++    requester = ticket.requester
++    return false if requester.nil?
++    return false unless requester.email.to_s.strip.downcase == sender
++
++    body = plain_text_body
++    return false if body.blank?
++
++    Ticket.transaction do
++      if %w[pending solved].include?(ticket.status.to_s)
++        ticket.status = "open"
++        ticket.save!
++      end
++
++      comment = ticket.comments.build(author: requester, body: body, public: true)
++      comment.save!
++
++      record_processed!(account, ticket)
++    end
++    true
++  end
++end
+diff --git a/app/mailers/ticket_mailer.rb b/app/mailers/ticket_mailer.rb
+new file mode 100644
+index 0000000..cd13034
+--- /dev/null
++++ b/app/mailers/ticket_mailer.rb
+@@ -0,0 +1,27 @@
++class TicketMailer < ApplicationMailer
++  # Sends a staff public reply on an email-origin ticket to the
++  # requester. Both From and Reply-To carry the ticket's private
++  # reply address at the support domain, so the customer's reply
++  # from their mail client returns to this conversation.
++  def public_reply(comment)
++    @comment = comment
++    @ticket = comment.ticket
++    @account = @ticket.account
++    @requester = @ticket.requester
++    @author = comment.author
++    @reply_address = @ticket.reply_address
++
++    subject = @ticket.subject.to_s.strip
++    subject = "Re: #{subject}" unless subject.match?(/\Are\s*:/i)
++
++    headers["X-Helpdesk-Ticket-Id"] = @ticket.id.to_s
++    headers["X-Helpdesk-Account"] = @account.subdomain.to_s
++
++    mail(
++      to: @requester.email,
++      from: @reply_address,
++      reply_to: @reply_address,
++      subject: subject
++    )
++  end
++end
+diff --git a/app/models/account.rb b/app/models/account.rb
+index 5094a65..4d41353 100644
+--- a/app/models/account.rb
++++ b/app/models/account.rb
+@@ -4,6 +4,7 @@ class Account < ApplicationRecord
+   has_many :email_verification_tokens, dependent: :destroy
+   has_many :password_reset_tokens, dependent: :destroy
+   has_many :tickets, dependent: :destroy
++  has_many :processed_inbound_emails, dependent: :destroy
+   has_many :invitations, dependent: :destroy
+ 
+   validates :name, presence: true
+diff --git a/app/models/comment.rb b/app/models/comment.rb
+index f7f0f0e..1aa9178 100644
+--- a/app/models/comment.rb
++++ b/app/models/comment.rb
+@@ -13,6 +13,8 @@ class Comment < ApplicationRecord
+ 
+   after_create :touch_ticket_if_public
+   after_update :touch_ticket_if_became_public
++  after_create :email_requester_if_staff_public_reply
++  after_update :email_requester_if_became_public
+ 
+   def public_comment?
+     read_attribute(:public) ? true : false
+@@ -31,4 +33,30 @@ class Comment < ApplicationRecord
+   rescue StandardError
+     nil
+   end
++
++  def email_requester_if_staff_public_reply
++    notify_requester_of_staff_reply
++  end
++
++  def email_requester_if_became_public
++    notify_requester_of_staff_reply if saved_change_to_public?
++  end
++
++  # A public reply from staff on a ticket that originated by email
++  # is also emailed to the requester (with the ticket's private
++  # reply address), so the conversation can continue by email.
++  # Private notes, customer comments, and portal-origin tickets
++  # never trigger an email.
++  def notify_requester_of_staff_reply
++    return unless public_comment?
++    return unless ticket&.persisted? && ticket.respond_to?(:email_origin?) && ticket.email_origin?
++    return unless author&.staff?
++    return if ticket.requester_id.present? && author.id == ticket.requester_id
++    return if ticket.requester.blank?
++
++    TicketMailer.public_reply(self).deliver_now
++  rescue StandardError => e
++    Rails.logger.warn("Failed to email requester about staff reply: #{e.class}: #{e.message}")
++    nil
++  end
+ end
+diff --git a/app/models/concerns/support_address.rb b/app/models/concerns/support_address.rb
+new file mode 100644
+index 0000000..5ac29fe
+--- /dev/null
++++ b/app/models/concerns/support_address.rb
+@@ -0,0 +1,71 @@
++require "digest"
++
++# Email addresses at the helpdesk support domain.
++#
++# Each business (account) receives mail at "<subdomain>@<domain>"
++# (e.g. acme@support.example.test). Each ticket additionally has a
++# private reply address "<subdomain>+ticket-<id>@<domain>" so that a
++# customer's reply from their mail client returns to the right
++# conversation.
++module SupportAddress
++  DEFAULT_DOMAIN = "support.example.test".freeze
++
++  module_function
++
++  def domain
++    raw = ENV["HELPDESK_SUPPORT_DOMAIN"].to_s.strip.downcase
++    raw = raw.sub(/\A@/, "").sub(/\.\z/, "")
++    raw.presence || DEFAULT_DOMAIN
++  end
++
++  def for_account(account)
++    return nil if account.nil?
++
++    "#{account.subdomain.to_s.strip.downcase}@#{domain}"
++  end
++
++  def reply_for(ticket)
++    return nil if ticket.nil? || ticket.id.nil?
++
++    subdomain = ticket.account&.subdomain.to_s.strip.downcase
++    local = subdomain.present? ? "#{subdomain}+ticket-#{ticket.id}" : "ticket-#{ticket.id}"
++    "#{local}@#{domain}"
++  end
++
++  # Normalizes a raw recipient/sender header value to a bare,
++  # downcased email address (dropping any display name).
++  def normalize_address(value)
++    return nil if value.nil?
++
++    text = value.to_s.strip
++    return nil if text.blank?
++
++    if text.include?("<") && text.include?(">")
++      extracted = text[/<([^>]*)>/, 1]
++      text = extracted if extracted
++    end
++    text = text.strip.sub(/\A</, "").sub(/>\z/, "").strip.downcase.sub(/\.\z/, "")
++    text.presence
++  end
++
++  # Extracts a ticket id encoded in a reply-address local part, or nil
++  # when the local part does not look like a ticket reply address.
++  # Accepts the forms we generate ("acme+ticket-42") plus common
++  # variants ("ticket-42", "ticket+42", "replies-42", "acme-42" is
++  # intentionally *not* matched here -- see SupportMailbox, which
++  # handles that only when no plain account matches).
++  def ticket_id_from_local(local)
++    text = local.to_s.strip.downcase
++    return nil if text.blank?
++
++    if (match = text.match(/(?:ticket|tickets|reply|replies|conversation|thread)[\-_+]?(\d+)/))
++      return match[1].to_i
++    end
++
++    if (match = text.match(/\A[^+]+\+(\d+)\z/))
++      return match[1].to_i
++    end
++
++    nil
++  end
++end
+diff --git a/app/models/processed_inbound_email.rb b/app/models/processed_inbound_email.rb
+new file mode 100644
+index 0000000..6b0241a
+--- /dev/null
++++ b/app/models/processed_inbound_email.rb
+@@ -0,0 +1,25 @@
++require "digest"
++
++# Records a Message-ID that has been *successfully* processed into a
++# ticket/comment. Used to deduplicate redeliveries by Message-ID.
++# Deliveries that are ignored/rejected (unknown or multiple
++# businesses, automated mail, a reply from someone other than the
++# requester, ...) are deliberately not recorded here, so a later,
++# valid redelivery with the same Message-ID can still be processed.
++class ProcessedInboundEmail < ApplicationRecord
++  belongs_to :account, optional: true
++  belongs_to :ticket, optional: true
++
++  validates :message_id_digest, presence: true, uniqueness: true
++
++  def self.digest_for(message_id)
++    normalized = message_id.to_s.strip.downcase.sub(/\A</, "").sub(/>\z/, "").strip
++    Digest::SHA256.hexdigest(normalized)
++  end
++
++  def self.processed?(message_id)
++    return false if message_id.to_s.strip.blank?
++
++    exists?(message_id_digest: digest_for(message_id))
++  end
++end
+diff --git a/app/models/ticket.rb b/app/models/ticket.rb
+index 97e5863..88293e3 100644
+--- a/app/models/ticket.rb
++++ b/app/models/ticket.rb
+@@ -1,17 +1,36 @@
+ class Ticket < ApplicationRecord
+   STATUSES = %w[open pending solved].freeze
+   PRIORITIES = %w[normal high].freeze
++  SOURCES = %w[portal email].freeze
+ 
+   belongs_to :account
+   belongs_to :requester, class_name: "User", inverse_of: :requested_tickets
+   belongs_to :assignee, class_name: "User", optional: true, inverse_of: :assigned_tickets
+   has_many :comments, dependent: :destroy, inverse_of: :ticket
++  has_many :processed_inbound_emails, dependent: :destroy, inverse_of: :ticket
+ 
+   validates :subject, presence: true
+   validates :status, presence: true, inclusion: { in: STATUSES }
+   validates :priority, presence: true, inclusion: { in: PRIORITIES }
++  validates :source, presence: true, inclusion: { in: SOURCES }
+ 
+   # Most recently active first. A new public comment touches the ticket
+   # (see Comment), so updated_at reflects the latest activity.
+   scope :recently_active, -> { order(updated_at: :desc, id: :desc) }
++
++  def email_origin?
++    respond_to?(:source) && source.to_s == "email"
++  end
++  alias from_email? email_origin?
++
++  # Private reply address for this ticket at the support domain,
++  # e.g. acme+ticket-42@support.example.test. Staff replies to
++  # email-origin tickets are sent from / reply-to this address so a
++  # customer's reply by email returns to this conversation.
++  def reply_address
++    SupportAddress.reply_for(self)
++  end
++  alias email_reply_address reply_address
++  alias support_reply_address reply_address
++  alias reply_to_address reply_address
+ end
+diff --git a/app/views/ticket_mailer/public_reply.text.erb b/app/views/ticket_mailer/public_reply.text.erb
+new file mode 100644
+index 0000000..9b7e76d
+--- /dev/null
++++ b/app/views/ticket_mailer/public_reply.text.erb
+@@ -0,0 +1,10 @@
++Hello <%= @requester.name %>,
++
++<%= @comment.body %>
++
++--
++<%= @author&.name %>, <%= @account.name %> Support
++
++You can reply to this email to continue this conversation.
++Reply to: <%= @reply_address %>
++Ticket: <%= @ticket.subject %>
+diff --git a/config/application.rb b/config/application.rb
+index b660a38..11bc5aa 100644
+--- a/config/application.rb
++++ b/config/application.rb
+@@ -20,5 +20,11 @@ module Helpdesk
+     config.action_mailer.perform_deliveries = true
+ 
+     config.active_storage.variant_processor = :disabled
++
++    # Accept inbound mail through Action Mailbox's relay ingress
++    # (POST /rails/action_mailbox/relay/inbound_emails), authenticated
++    # with the RAILS_INBOUND_EMAIL_PASSWORD environment variable
++    # (or the action_mailbox.ingress_password credential).
++    config.action_mailbox.ingress = :relay
+   end
+ end
+diff --git a/config/environments/production.rb b/config/environments/production.rb
+index f22fbc8..050e176 100644
+--- a/config/environments/production.rb
++++ b/config/environments/production.rb
+@@ -1,6 +1,9 @@
+ require "active_support/core_ext/integer/time"
+ 
+ Rails.application.configure do
++  # Prepare the ingress controller used to receive mail
++  config.action_mailbox.ingress = :relay
++
+   # Settings specified here will take precedence over those in config/application.rb.
+ 
+   # Code is not reloaded between requests.
+diff --git a/config/environments/test.rb b/config/environments/test.rb
+index c2095b1..6938a95 100644
+--- a/config/environments/test.rb
++++ b/config/environments/test.rb
+@@ -36,6 +36,17 @@ Rails.application.configure do
+   # ActionMailer::Base.deliveries array.
+   config.action_mailer.delivery_method = :test
+ 
++  # Process Action Mailbox routing (and any other jobs) inline in
++  # tests, so an email POSTed to the relay ingress is turned into a
++  # ticket/comment before the request completes -- no separate
++  # worker needed.
++  config.active_job.queue_adapter = :inline
++  config.action_mailbox.ingress = :relay
++  # The inline adapter cannot schedule jobs for the future, and
++  # incineration of processed inbound email is scheduled 30 days
++  # out -- disable it in tests so routing can run inline.
++  config.action_mailbox.incinerate = false
++
+   # Set host to be used by links generated in mailer templates.
+   config.action_mailer.default_url_options = { host: "example.com" }
+ 
+diff --git a/config/initializers/action_mailbox.rb b/config/initializers/action_mailbox.rb
+new file mode 100644
+index 0000000..19cfc18
+--- /dev/null
++++ b/config/initializers/action_mailbox.rb
+@@ -0,0 +1,60 @@
++# Allow a redelivery of an identical message (same Message-ID and
++# same checksum) to be processed when the earlier delivery was
++# rejected/failed (bounced/failed) rather than successfully
++# delivered. Stock Action Mailbox deduplicates on the unique
++# [message_id, message_checksum] index and silently drops every
++# redelivery of an identical source; that would let an invalid
++# first delivery permanently block a later, valid retry with the
++# same Message-ID. Successfully delivered duplicates, and
++# duplicates that are still pending/processing, keep the stock
++# deduplication behaviour.
++module InboundEmailRedelivery
++  def create_and_extract_message_id!(source, **options)
++    message_checksum = OpenSSL::Digest::SHA1.hexdigest(source)
++    message_id = extract_message_id(source) || generate_missing_message_id(message_checksum)
++
++    existing = find_by(message_id: message_id, message_checksum: message_checksum)
++    if existing
++      return nil if existing.pending? || existing.processing? || existing.delivered?
++
++      # bounced / failed: replace the rejected record so this
++      # redelivery is routed again.
++      existing.destroy!
++    end
++
++    create!(
++      raw_email: create_and_upload_raw_email!(source),
++      message_id: message_id,
++      message_checksum: message_checksum,
++      **options
++    )
++  rescue ActiveRecord::RecordNotUnique
++    nil
++  end
++end
++
++ActiveSupport.on_load(:action_mailbox_inbound_email) do
++  singleton_class.prepend(InboundEmailRedelivery) unless singleton_class.ancestors.include?(InboundEmailRedelivery)
++end
++
++# The relay ingress is authenticated with the
++# RAILS_INBOUND_EMAIL_PASSWORD environment variable. Stock Action
++# Mailbox prefers the encrypted credentials password when both are
++# present; give the environment variable precedence (falling back
++# to credentials when it is not set).
++module InboundEmailPasswordPrecedence
++  private
++
++  def password
++    ENV["RAILS_INBOUND_EMAIL_PASSWORD"].presence || super
++  end
++end
++
++begin
++  base_controller = ActionMailbox::BaseController
++  base_controller.prepend(InboundEmailPasswordPrecedence) unless base_controller.ancestors.include?(InboundEmailPasswordPrecedence)
++rescue StandardError
++  # Engine not loaded yet in some boot paths; stock behaviour
++  # (credentials, then ENV) still applies.
++  nil
++end
+diff --git a/db/migrate/20261222120440_create_active_storage_tables.active_storage.rb b/db/migrate/20261222120440_create_active_storage_tables.active_storage.rb
+new file mode 100644
+index 0000000..6bd8bd0
+--- /dev/null
++++ b/db/migrate/20261222120440_create_active_storage_tables.active_storage.rb
+@@ -0,0 +1,57 @@
++# This migration comes from active_storage (originally 20170806125915)
++class CreateActiveStorageTables < ActiveRecord::Migration[7.0]
++  def change
++    # Use Active Record's configured type for primary and foreign keys
++    primary_key_type, foreign_key_type = primary_and_foreign_key_types
++
++    create_table :active_storage_blobs, id: primary_key_type do |t|
++      t.string   :key,          null: false
++      t.string   :filename,     null: false
++      t.string   :content_type
++      t.text     :metadata
++      t.string   :service_name, null: false
++      t.bigint   :byte_size,    null: false
++      t.string   :checksum
++
++      if connection.supports_datetime_with_precision?
++        t.datetime :created_at, precision: 6, null: false
++      else
++        t.datetime :created_at, null: false
++      end
++
++      t.index [ :key ], unique: true
++    end
++
++    create_table :active_storage_attachments, id: primary_key_type do |t|
++      t.string     :name,     null: false
++      t.references :record,   null: false, polymorphic: true, index: false, type: foreign_key_type
++      t.references :blob,     null: false, type: foreign_key_type
++
++      if connection.supports_datetime_with_precision?
++        t.datetime :created_at, precision: 6, null: false
++      else
++        t.datetime :created_at, null: false
++      end
++
++      t.index [ :record_type, :record_id, :name, :blob_id ], name: :index_active_storage_attachments_uniqueness, unique: true
++      t.foreign_key :active_storage_blobs, column: :blob_id
++    end
++
++    create_table :active_storage_variant_records, id: primary_key_type do |t|
++      t.belongs_to :blob, null: false, index: false, type: foreign_key_type
++      t.string :variation_digest, null: false
++
++      t.index [ :blob_id, :variation_digest ], name: :index_active_storage_variant_records_uniqueness, unique: true
++      t.foreign_key :active_storage_blobs, column: :blob_id
++    end
++  end
++
++  private
++    def primary_and_foreign_key_types
++      config = Rails.configuration.generators
++      setting = config.options[config.orm][:primary_key_type]
++      primary_key_type = setting || :primary_key
++      foreign_key_type = setting || :bigint
++      [ primary_key_type, foreign_key_type ]
++    end
++end
+diff --git a/db/migrate/20261222120441_create_action_mailbox_tables.action_mailbox.rb b/db/migrate/20261222120441_create_action_mailbox_tables.action_mailbox.rb
+new file mode 100644
+index 0000000..7b2b807
+--- /dev/null
++++ b/db/migrate/20261222120441_create_action_mailbox_tables.action_mailbox.rb
+@@ -0,0 +1,20 @@
++# This migration comes from action_mailbox (originally 20180917164000)
++class CreateActionMailboxTables < ActiveRecord::Migration[6.0]
++  def change
++    create_table :action_mailbox_inbound_emails, id: primary_key_type do |t|
++      t.integer :status, default: 0, null: false
++      t.string  :message_id, null: false
++      t.string  :message_checksum, null: false
++
++      t.timestamps
++
++      t.index [ :message_id, :message_checksum ], name: "index_action_mailbox_inbound_emails_uniqueness", unique: true
++    end
++  end
++
++  private
++    def primary_key_type
++      config = Rails.configuration.generators
++      config.options[config.orm][:primary_key_type] || :primary_key
++    end
++end
+diff --git a/db/migrate/20261222120600_add_source_to_tickets.rb b/db/migrate/20261222120600_add_source_to_tickets.rb
+new file mode 100644
+index 0000000..c57b2d9
+--- /dev/null
++++ b/db/migrate/20261222120600_add_source_to_tickets.rb
+@@ -0,0 +1,6 @@
++class AddSourceToTickets < ActiveRecord::Migration[8.1]
++  def change
++    add_column :tickets, :source, :string, null: false, default: "portal"
++    add_index :tickets, :source
++  end
++end
+diff --git a/db/migrate/20261222120601_create_processed_inbound_emails.rb b/db/migrate/20261222120601_create_processed_inbound_emails.rb
+new file mode 100644
+index 0000000..4e91707
+--- /dev/null
++++ b/db/migrate/20261222120601_create_processed_inbound_emails.rb
+@@ -0,0 +1,14 @@
++class CreateProcessedInboundEmails < ActiveRecord::Migration[8.1]
++  def change
++    create_table :processed_inbound_emails do |t|
++      t.string :message_id_digest, null: false
++      t.text :message_id
++      t.references :account, foreign_key: true
++      t.references :ticket, foreign_key: true
++
++      t.timestamps
++    end
++
++    add_index :processed_inbound_emails, :message_id_digest, unique: true
++  end
++end
+diff --git a/db/schema.rb b/db/schema.rb
+index a7c6506..7ff27d1 100644
+--- a/db/schema.rb
++++ b/db/schema.rb
+@@ -10,7 +10,7 @@
+ #
+ # It's strongly recommended that you check this file into your version control system.
+ 
+-ActiveRecord::Schema[8.1].define(version: 2026_01_01_000011) do
++ActiveRecord::Schema[8.1].define(version: 2026_12_22_120601) do
+   # These are extensions that must be enabled in order to support this database
+   enable_extension "pg_catalog.plpgsql"
+ 
+@@ -23,6 +23,43 @@ ActiveRecord::Schema[8.1].define(version: 2026_01_01_000011) do
+     t.index ["subdomain"], name: "index_accounts_on_subdomain", unique: true
+   end
+ 
++  create_table "action_mailbox_inbound_emails", force: :cascade do |t|
++    t.integer "status", default: 0, null: false
++    t.string "message_id", null: false
++    t.string "message_checksum", null: false
++    t.datetime "created_at", null: false
++    t.datetime "updated_at", null: false
++    t.index ["message_id", "message_checksum"], name: "index_action_mailbox_inbound_emails_uniqueness", unique: true
++  end
++
++  create_table "active_storage_attachments", force: :cascade do |t|
++    t.string "name", null: false
++    t.string "record_type", null: false
++    t.bigint "record_id", null: false
++    t.bigint "blob_id", null: false
++    t.datetime "created_at", null: false
++    t.index ["blob_id"], name: "index_active_storage_attachments_on_blob_id"
++    t.index ["record_type", "record_id", "name", "blob_id"], name: "index_active_storage_attachments_uniqueness", unique: true
++  end
++
++  create_table "active_storage_blobs", force: :cascade do |t|
++    t.string "key", null: false
++    t.string "filename", null: false
++    t.string "content_type"
++    t.text "metadata"
++    t.string "service_name", null: false
++    t.bigint "byte_size", null: false
++    t.string "checksum"
++    t.datetime "created_at", null: false
++    t.index ["key"], name: "index_active_storage_blobs_on_key", unique: true
++  end
++
++  create_table "active_storage_variant_records", force: :cascade do |t|
++    t.bigint "blob_id", null: false
++    t.string "variation_digest", null: false
++    t.index ["blob_id", "variation_digest"], name: "index_active_storage_variant_records_uniqueness", unique: true
++  end
++
+   create_table "comments", force: :cascade do |t|
+     t.bigint "ticket_id", null: false
+     t.bigint "author_id", null: false
+@@ -81,6 +118,18 @@ ActiveRecord::Schema[8.1].define(version: 2026_01_01_000011) do
+     t.index ["user_id"], name: "index_password_reset_tokens_on_user_id"
+   end
+ 
++  create_table "processed_inbound_emails", force: :cascade do |t|
++    t.string "message_id_digest", null: false
++    t.text "message_id"
++    t.bigint "account_id"
++    t.bigint "ticket_id"
++    t.datetime "created_at", null: false
++    t.datetime "updated_at", null: false
++    t.index ["account_id"], name: "index_processed_inbound_emails_on_account_id"
++    t.index ["message_id_digest"], name: "index_processed_inbound_emails_on_message_id_digest", unique: true
++    t.index ["ticket_id"], name: "index_processed_inbound_emails_on_ticket_id"
++  end
++
+   create_table "sessions", force: :cascade do |t|
+     t.bigint "user_id", null: false
+     t.bigint "account_id", null: false
+@@ -101,6 +150,7 @@ ActiveRecord::Schema[8.1].define(version: 2026_01_01_000011) do
+     t.datetime "updated_at", null: false
+     t.bigint "assignee_id"
+     t.string "priority", default: "normal", null: false
++    t.string "source", default: "portal", null: false
+     t.index ["account_id", "assignee_id"], name: "index_tickets_on_account_id_and_assignee_id"
+     t.index ["account_id", "priority"], name: "index_tickets_on_account_id_and_priority"
+     t.index ["account_id", "requester_id"], name: "index_tickets_on_account_id_and_requester_id"
+@@ -108,6 +158,7 @@ ActiveRecord::Schema[8.1].define(version: 2026_01_01_000011) do
+     t.index ["assignee_id"], name: "index_tickets_on_assignee_id"
+     t.index ["priority"], name: "index_tickets_on_priority"
+     t.index ["requester_id"], name: "index_tickets_on_requester_id"
++    t.index ["source"], name: "index_tickets_on_source"
+     t.index ["status"], name: "index_tickets_on_status"
+     t.index ["updated_at"], name: "index_tickets_on_updated_at"
+   end
+@@ -129,6 +180,8 @@ ActiveRecord::Schema[8.1].define(version: 2026_01_01_000011) do
+     t.index ["email"], name: "index_users_on_email"
+   end
+ 
++  add_foreign_key "active_storage_attachments", "active_storage_blobs", column: "blob_id"
++  add_foreign_key "active_storage_variant_records", "active_storage_blobs", column: "blob_id"
+   add_foreign_key "comments", "tickets"
+   add_foreign_key "comments", "users", column: "author_id"
+   add_foreign_key "email_verification_tokens", "accounts"
+@@ -138,6 +191,8 @@ ActiveRecord::Schema[8.1].define(version: 2026_01_01_000011) do
+   add_foreign_key "invitations", "users", column: "inviter_id"
+   add_foreign_key "password_reset_tokens", "accounts"
+   add_foreign_key "password_reset_tokens", "users"
++  add_foreign_key "processed_inbound_emails", "accounts"
++  add_foreign_key "processed_inbound_emails", "tickets"
+   add_foreign_key "sessions", "accounts"
+   add_foreign_key "sessions", "users"
+   add_foreign_key "tickets", "accounts"
+diff --git a/test/integration/inbound_email_test.rb b/test/integration/inbound_email_test.rb
+new file mode 100644
+index 0000000..a7e8180
+--- /dev/null
++++ b/test/integration/inbound_email_test.rb
+@@ -0,0 +1,296 @@
++require "test_helper"
++
++class InboundEmailTest < ActionDispatch::IntegrationTest
++  setup do
++    ENV["RAILS_INBOUND_EMAIL_PASSWORD"] = "test-inbound-password"
++    ENV.delete("HELPDESK_SUPPORT_DOMAIN")
++    ActionMailer::Base.deliveries.clear
++
++    @account = Account.create!(name: "Acme", subdomain: "acme")
++    @other = Account.create!(name: "Beta", subdomain: "beta")
++    @admin = @account.users.create!(name: "Admin", email: "admin@acme.test", password: "password-123", role: "admin", verified: true)
++    @customer = @account.users.create!(name: "Carol Customer", email: "carol@example.test", password: "password-123", role: "customer", verified: true)
++  end
++
++  teardown do
++    ENV.delete("RAILS_INBOUND_EMAIL_PASSWORD")
++  end
++
++  test "email to plain support address opens ticket for existing customer" do
++    post_email(raw_mail(from: "carol@example.test", to: "acme@support.example.test", subject: "Printer broken", body: "It does not print.", message_id: "msg-1@x"))
++    assert_response :success
++    ticket = Ticket.find_by(subject: "Printer broken")
++    assert ticket, "expected ticket"
++    assert_equal @account.id, ticket.account_id
++    assert_equal @customer.id, ticket.requester_id
++    assert_equal "email", ticket.source
++    assert_equal "It does not print.", ticket.comments.first.body
++  end
++
++  test "email finds business via Cc and creates unverified customer with verification email" do
++    post_email(raw_mail(from: "New Person <newbie@example.test>", to: "someone@example.test", cc: "acme@support.example.test", subject: "Help", body: "Need help.", message_id: "msg-2@x"))
++    assert_response :success
++    user = User.find_by(email: "newbie@example.test")
++    assert user
++    assert_equal @account.id, user.account_id
++    assert_equal "customer", user.role
++    assert_not user.verified
++    assert_equal "New Person", user.name
++    assert Ticket.exists?(requester_id: user.id)
++    verification = ActionMailer::Base.deliveries.select { |m| Array(m.to).include?("newbie@example.test") }
++    assert verification.any?, "expected verification email, deliveries=#{ActionMailer::Base.deliveries.map(&:subject).inspect}"
++  end
++
++  test "mail to multiple businesses is ignored" do
++    assert_no_difference -> { Ticket.count } do
++      post_email(raw_mail(from: "carol@example.test", to: "acme@support.example.test", cc: "beta@support.example.test", subject: "Both", body: "x", message_id: "msg-3@x"))
++    end
++    assert_response :success
++  end
++
++  test "mail to unknown business is ignored" do
++    assert_no_difference -> { Ticket.count } do
++      post_email(raw_mail(from: "carol@example.test", to: "nope@support.example.test", subject: "Lost", body: "x", message_id: "msg-4@x"))
++    end
++  end
++
++  test "duplicate Message-ID delivery creates only one ticket" do
++    raw = raw_mail(from: "carol@example.test", to: "acme@support.example.test", subject: "Subj", body: "Body", message_id: "dup-1@x")
++    post_email(raw)
++    assert_difference -> { Ticket.count }, 0 do
++      post_email(raw)
++    end
++    # Same Message-ID, different source (different subject/body) also deduped
++    raw2 = raw_mail(from: "carol@example.test", to: "acme@support.example.test", subject: "Other", body: "Other body", message_id: "dup-1@x")
++    assert_no_difference -> { Ticket.count } do
++      post_email(raw2)
++    end
++  end
++
++  test "invalid delivery does not block later valid retry with same Message-ID" do
++    raw_invalid = raw_mail(from: "carol@example.test", to: "acme@support.example.test", cc: "beta@support.example.test", subject: "Retry me", body: "please", message_id: "retry-1@x")
++    post_email(raw_invalid)
++    assert_equal 0, Ticket.count
++
++    raw_valid = raw_mail(from: "carol@example.test", to: "acme@support.example.test", subject: "Retry me", body: "please", message_id: "retry-1@x")
++    post_email(raw_valid)
++    assert_equal 1, Ticket.count
++  end
++
++  test "identical invalid delivery does not block later valid identical retry" do
++    # First: unknown business (no such account yet). Then create account, resend identical.
++    raw = raw_mail(from: "carol2@example.test", to: "gamma@support.example.test", subject: "Gamma help", body: "hi", message_id: "retry-2@x")
++    post_email(raw)
++    assert_equal 0, Ticket.count
++    gamma = Account.create!(name: "Gamma", subdomain: "gamma")
++    post_email(raw)
++    assert_equal 1, Ticket.count
++    assert_equal gamma.id, Ticket.last.account_id
++  end
++
++  test "automated and list mail is ignored" do
++    assert_no_difference -> { Ticket.count } do
++      post_email(raw_mail(from: "carol@example.test", to: "acme@support.example.test", subject: "Auto", body: "x", message_id: "auto-1@x", headers: { "List-Id" => "<list.example.test>", "Precedence" => "bulk" }))
++    end
++    assert_no_difference -> { Ticket.count } do
++      post_email(raw_mail(from: "mailer-daemon@example.test", to: "acme@support.example.test", subject: "bounce", body: "x", message_id: "auto-2@x"))
++    end
++    assert_no_difference -> { Ticket.count } do
++      post_email(raw_mail(from: "carol@example.test", to: "acme@support.example.test", subject: "away", body: "x", message_id: "auto-3@x", headers: { "Auto-Submitted" => "auto-replied" }))
++    end
++  end
++
++  test "staff public reply emails requester with private reply address and reply reopens ticket" do
++    post_email(raw_mail(from: "carol@example.test", to: "acme@support.example.test", subject: "Printer", body: "Broken", message_id: "staff-1@x"))
++    ticket = Ticket.last
++    ticket.update!(status: "solved")
++    ActionMailer::Base.deliveries.clear
++
++    # Staff posts public reply via API
++    token = login(@admin)
++    patch "/api/v1/tickets/#{ticket.id}", params: { ticket: { comment: { body: "Have you tried turning it off?", public: true } } }.to_json, headers: auth(token)
++    assert_response :success
++
++    mail = ActionMailer::Base.deliveries.last
++    assert mail, "expected staff reply email"
++    assert_includes Array(mail.to), "carol@example.test"
++    reply_to = Array(mail.reply_to).first
++    assert reply_to, "expected reply-to"
++    assert reply_to.end_with?("@support.example.test")
++    body_text = mail.text_part ? mail.text_part.body.decoded : mail.body.decoded
++    assert_includes body_text, "Have you tried turning it off?"
++
++    # Customer replies to the private address
++    assert_no_difference -> { Ticket.count } do
++      post_email(raw_mail(from: "carol@example.test", to: reply_to, subject: "Re: Printer", body: "Tried that, still broken", message_id: "reply-1@x"))
++    end
++    ticket.reload
++    assert_equal "open", ticket.status
++    assert_equal "Tried that, still broken", ticket.comments.chronological.last.body
++    assert_equal @customer.id, ticket.comments.chronological.last.author_id
++  end
++
++  test "only requester may reply by email" do
++    post_email(raw_mail(from: "carol@example.test", to: "acme@support.example.test", subject: "Printer", body: "Broken", message_id: "only-1@x"))
++    ticket = Ticket.last
++    ticket.update!(status: "pending")
++    reply_address = ticket.reply_address
++
++    assert_no_difference -> { ticket.comments.count } do
++      post_email(raw_mail(from: "mallory@example.test", to: reply_address, subject: "Re: Printer", body: "hacked", message_id: "only-2@x"))
++    end
++    assert_equal "pending", ticket.reload.status
++    assert_not User.exists?(email: "mallory@example.test")
++  end
++
++  test "new message to plain support address opens new ticket even with Re subject" do
++    post_email(raw_mail(from: "carol@example.test", to: "acme@support.example.test", subject: "Printer", body: "Broken", message_id: "new-1@x"))
++    ticket = Ticket.last
++    post_email(raw_mail(from: "carol@example.test", to: "acme@support.example.test", subject: "Re: Printer", body: "Another thing", message_id: "new-2@x"))
++    assert_equal 2, Ticket.count
++    assert_not_equal ticket.id, Ticket.last.id
++  end
++
++  test "private staff note does not email requester" do
++    post_email(raw_mail(from: "carol@example.test", to: "acme@support.example.test", subject: "Printer", body: "Broken", message_id: "priv-1@x"))
++    ticket = Ticket.last
++    ActionMailer::Base.deliveries.clear
++    token = login(@admin)
++    patch "/api/v1/tickets/#{ticket.id}", params: { ticket: { comment: { body: "internal note", public: false } } }.to_json, headers: auth(token)
++    assert_response :success
++    assert_empty ActionMailer::Base.deliveries.select { |m| Array(m.to).include?("carol@example.test") }
++  end
++
++  test "staff reply to portal ticket does not email" do
++    ticket = @account.tickets.create!(requester: @customer, subject: "Portal", status: "open", source: "portal")
++    ActionMailer::Base.deliveries.clear
++    token = login(@admin)
++    patch "/api/v1/tickets/#{ticket.id}", params: { ticket: { comment: { body: "hello portal", public: true } } }.to_json, headers: auth(token)
++    assert_response :success
++    assert_empty ActionMailer::Base.deliveries.select { |m| Array(m.to).include?("carol@example.test") }
++  end
++
++  test "unauthenticated relay post is rejected" do
++    raw = raw_mail(from: "carol@example.test", to: "acme@support.example.test", subject: "Nope", body: "x", message_id: "noauth-1@x")
++    post "/rails/action_mailbox/relay/inbound_emails", params: raw, headers: { "CONTENT_TYPE" => "message/rfc822" }
++    assert_response :unauthorized
++    assert_equal 0, Ticket.count
++  end
++
++  test "multipart mail uses the plain-text part" do
++    mail = Mail.new do
++      from "carol@example.test"
++      to "acme@support.example.test"
++      subject "Multipart"
++      text_part { body "Plain text body" }
++      html_part { body "<p>HTML body</p>" }
++    end
++    mail.header["Message-ID"] = "<multipart-1@x>"
++    post_email(mail.to_s)
++    assert_response :success
++    assert_equal "Plain text body", Ticket.last.comments.first.body
++  end
++
++  test "business is found from Bcc and from a subdomain of the support domain" do
++    post_email(raw_mail(from: "carol@example.test", to: "someone@example.test", subject: "Bcc", body: "hi", message_id: "bcc-1@x", bcc: "acme@support.example.test"))
++    assert_equal @account.id, Ticket.last.account_id
++
++    post_email(raw_mail(from: "carol@example.test", to: "support@acme.support.example.test", subject: "Suffix plain", body: "hi", message_id: "suffix-1@x"))
++    assert_equal @account.id, Ticket.last.account_id
++
++    ticket = Ticket.last
++    ticket.update!(status: "solved")
++    post_email(raw_mail(from: "carol@example.test", to: "ticket-#{ticket.id}@acme.support.example.test", subject: "Re: Suffix plain", body: "still broken", message_id: "suffix-2@x"))
++    assert_equal "open", ticket.reload.status
++    assert_equal "still broken", ticket.comments.chronological.last.body
++  end
++
++  test "emailed-created customer can verify and set a password to use the portal" do
++    post_email(raw_mail(from: "portaluser@example.test", to: "acme@support.example.test", subject: "Hi", body: "hello", message_id: "portal-1@x"))
++    user = User.find_by(email: "portaluser@example.test")
++    assert user
++    assert_not user.verified
++
++    verification_mail = ActionMailer::Base.deliveries.find { |m| Array(m.to).include?("portaluser@example.test") }
++    assert verification_mail
++    text = verification_mail.text_part ? verification_mail.text_part.body.decoded : verification_mail.body.decoded
++    token = text[/token=([^&\s]+)/, 1]
++    assert token, "expected verification token in email: #{text.inspect}"
++
++    post "/api/v1/email_verifications/confirm", params: { email_verification: { token: CGI.unescape(token) } }.to_json, headers: { "Content-Type" => "application/json", "X-Helpdesk-Account" => "acme" }
++    assert_response :success
++    assert user.reload.verified
++
++    post "/api/v1/password_resets", params: { password_reset: { email: "portaluser@example.test" } }.to_json, headers: { "Content-Type" => "application/json", "X-Helpdesk-Account" => "acme" }
++    assert_response :success
++    reset_mail = ActionMailer::Base.deliveries.last
++    reset_text = reset_mail.text_part ? reset_mail.text_part.body.decoded : reset_mail.body.decoded
++    reset_token = reset_text[/token=([^&\s]+)/, 1]
++    post "/api/v1/password_resets/confirm", params: { password_reset: { token: CGI.unescape(reset_token), password: "new-password-123" } }.to_json, headers: { "Content-Type" => "application/json", "X-Helpdesk-Account" => "acme" }
++    assert_response :success
++
++    post "/api/v1/sessions", params: { session: { email: "portaluser@example.test", password: "new-password-123" } }.to_json, headers: { "Content-Type" => "application/json", "X-Helpdesk-Account" => "acme" }
++    assert_response :success
++  end
++
++  test "routing via ActionMailbox test helper also opens a ticket" do
++    require "action_mailbox/test_helper"
++    extend ActionMailbox::TestHelper
++    receive_inbound_email_from_mail(from: "carol@example.test", to: "acme@support.example.test", subject: "Via helper", body: "helper body")
++    ticket = Ticket.find_by(subject: "Via helper")
++    assert ticket
++    assert_equal "helper body", ticket.comments.first.body
++  end
++
++  test "account with an email ticket can be destroyed" do
++    post_email(raw_mail(from: "carol@example.test", to: "acme@support.example.test", subject: "Doomed", body: "bye", message_id: "doomed-1@x"))
++    assert_difference -> { Account.count }, -1 do
++      @account.destroy!
++    end
++  end
++
++  test "custom support domain env is honored" do
++    ENV["HELPDESK_SUPPORT_DOMAIN"] = "support.helpdesk.test"
++    begin
++      post_email(raw_mail(from: "carol@example.test", to: "acme@support.helpdesk.test", subject: "Custom", body: "x", message_id: "custom-1@x"))
++      assert_equal 1, Ticket.count
++      assert Ticket.last.reply_address.end_with?("@support.helpdesk.test")
++    ensure
++      ENV.delete("HELPDESK_SUPPORT_DOMAIN")
++    end
++  end
++
++  private
++
++  def raw_mail(from:, to:, subject:, body:, message_id: nil, cc: nil, bcc: nil, headers: {})
++    mail = Mail.new
++    mail.from = from
++    mail.to = to
++    mail.cc = cc if cc
++    if bcc
++      mail.bcc = bcc
++      mail[:bcc].include_in_headers = true
++    end
++    mail.subject = subject
++    mail.body = body
++    mail.header["Message-ID"] = "<#{message_id}>" if message_id
++    headers.each { |k, v| mail.header[k] = v }
++    mail.to_s
++  end
++
++  def post_email(raw)
++    credentials = ActionController::HttpAuthentication::Basic.encode_credentials("actionmailbox", "test-inbound-password")
++    post "/rails/action_mailbox/relay/inbound_emails", params: raw, headers: { "CONTENT_TYPE" => "message/rfc822", "HTTP_AUTHORIZATION" => credentials }
++  end
++
++  def login(user)
++    # Directly create a session token (faster and avoids verified checks)
++    raw = SecureRandom.urlsafe_base64(32)
++    Session.create!(user: user, account: user.account, token_digest: Session.digest(raw))
++    raw
++  end
++
++  def auth(token)
++    { "Authorization" => "Bearer #{token}", "Content-Type" => "application/json" }
++  end
++end

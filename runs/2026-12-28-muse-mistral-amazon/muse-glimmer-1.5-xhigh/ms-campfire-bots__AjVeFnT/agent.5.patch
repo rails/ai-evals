@@ -1,0 +1,521 @@
+diff --git a/app/controllers/bots/messages_controller.rb b/app/controllers/bots/messages_controller.rb
+index 3d2ba13..1db03c7 100644
+--- a/app/controllers/bots/messages_controller.rb
++++ b/app/controllers/bots/messages_controller.rb
+@@ -13,6 +13,12 @@ class Bots::MessagesController < ApplicationController
+     bot = User.bots.find_by(bot_code: params[:bot_code])
+     return head :unauthorized unless bot&.memberships&.exists?(room_id: room.id)
+ 
++    status = bot.attempt_bot_post
++    return head :forbidden if status == :suspended
++    if status == :cooldown
++      return head :too_many_requests, "Retry-After" => bot.bot_cooldown_remaining_seconds.to_s
++    end
++
+     # curl sends no charset, so raw_post arrives tagged ISO-8859-1.
+     body = request.raw_post.dup.force_encoding("UTF-8").presence
+     return head :unprocessable_content unless body
+diff --git a/app/controllers/bots_controller.rb b/app/controllers/bots_controller.rb
+index 0805b7a..cd5a6eb 100644
+--- a/app/controllers/bots_controller.rb
++++ b/app/controllers/bots_controller.rb
+@@ -1,5 +1,5 @@
+ class BotsController < ApplicationController
+-  before_action :set_bot, only: %i[ edit update destroy ]
++  before_action :set_bot, only: %i[ edit update destroy reactivate ]
+ 
+   def index
+     @bots = visible_bots.ordered
+@@ -44,6 +44,13 @@ class BotsController < ApplicationController
+     redirect_to bots_url
+   end
+ 
++  def reactivate
++    return head :forbidden unless Current.user.administrator?
++
++    @bot.reactivate_bot!
++    redirect_to bots_url
++  end
++
+   private
+     def set_bot
+       @bot = visible_bots.find(params[:id])
+diff --git a/app/jobs/bots/webhook_job.rb b/app/jobs/bots/webhook_job.rb
+index 72b6610..f173253 100644
+--- a/app/jobs/bots/webhook_job.rb
++++ b/app/jobs/bots/webhook_job.rb
+@@ -10,6 +10,7 @@ class Bots::WebhookJob < ApplicationJob
+   # post a 200 text/HTML reply as the bot's message in that room.
+   def perform(bot, target = nil, room: nil, event: nil)
+     return if bot.webhook_url.blank?
++    return if bot.bot_suspended?
+ 
+     room ||= target if target.is_a?(Room)
+     message = target if target.is_a?(Message)
+@@ -32,9 +33,23 @@ class Bots::WebhookJob < ApplicationJob
+       request = Net::HTTP::Post.new(uri.request_uri, "Content-Type" => "application/json")
+       request.body = JSON.generate(payload)
+ 
+-      Net::HTTP.start(uri.host, uri.port, open_timeout: OPEN_TIMEOUT, read_timeout: READ_TIMEOUT, use_ssl: uri.scheme == "https") do |http|
+-        http.request(request)
++      begin
++        response = Net::HTTP.start(uri.host, uri.port, open_timeout: OPEN_TIMEOUT, read_timeout: READ_TIMEOUT, use_ssl: uri.scheme == "https") do |http|
++          http.request(request)
++        end
++      rescue => error
++        bot.record_webhook_failure
++        Rails.logger.error("Bot webhook failed for bot #{bot.id}: #{error.class} #{error.message}")
++        return
+       end
++
++      if (200..299).cover?(response.code.to_i)
++        bot.record_webhook_success
++      else
++        bot.record_webhook_failure
++      end
++
++      response
+     end
+ 
+     def post_reply(bot, room, response)
+@@ -44,6 +59,7 @@ class Bots::WebhookJob < ApplicationJob
+ 
+       body = response.body.presence
+       return unless body
++      return unless bot.attempt_bot_post == :allowed
+ 
+       reply = room.messages.create!(body: body, creator: bot)
+       reply.broadcast_create
+diff --git a/app/models/membership.rb b/app/models/membership.rb
+index f7d3d43..c30c566 100644
+--- a/app/models/membership.rb
++++ b/app/models/membership.rb
+@@ -30,6 +30,7 @@ class Membership < ApplicationRecord
+     # never trigger it.
+     def notify_bot_joined
+       return unless user.bot?
++      return if user.bot_suspended?
+       return if room.direct?
+ 
+       Bots::WebhookJob.perform_later(user, room)
+diff --git a/app/models/message/mentionee.rb b/app/models/message/mentionee.rb
+index 09f8e2e..7fdda7a 100644
+--- a/app/models/message/mentionee.rb
++++ b/app/models/message/mentionee.rb
+@@ -10,9 +10,10 @@ module Message::Mentionee
+   end
+ 
+   def notify_mentioned_bots
+-    mentioned_bots.each do |bot|
+-      next if bot == creator
+-      next if bot.webhook_url.blank?
++      mentioned_bots.each do |bot|
++        next if bot == creator
++        next if bot.bot_suspended?
++        next if bot.webhook_url.blank?
+ 
+       Bots::WebhookJob.perform_later(bot, self)
+     end
+diff --git a/app/models/user.rb b/app/models/user.rb
+index 386edd2..fdd9827 100644
+--- a/app/models/user.rb
++++ b/app/models/user.rb
+@@ -1,5 +1,5 @@
+ class User < ApplicationRecord
+-  include Avatar, Bannable, Mentionable, Role, Transferable
++  include Avatar, Bannable, BotGuard, Mentionable, Role, Transferable
+ 
+   has_many :memberships, dependent: :delete_all
+   has_many :rooms, through: :memberships
+diff --git a/app/models/user/bot_guard.rb b/app/models/user/bot_guard.rb
+new file mode 100644
+index 0000000..1cdf235
+--- /dev/null
++++ b/app/models/user/bot_guard.rb
+@@ -0,0 +1,108 @@
++module User::BotGuard
++  extend ActiveSupport::Concern
++
++  # Fixed limits for misbehaving bots. These are intentionally not
++  # configurable through account settings.
++  MESSAGE_LIMIT = 10
++  MESSAGE_WINDOW = 10.seconds
++  COOLDOWN_DURATION = 30.seconds
++  COOLDOWN_ATTEMPTS_BEFORE_SUSPENSION = 5
++  WEBHOOK_FAILURES_BEFORE_SUSPENSION = 10
++
++  FLOODING_SUSPENSION_REASON = "Rate limit exceeded: too many messages posted"
++  WEBHOOK_SUSPENSION_REASON = "Too many consecutive failed webhook deliveries"
++
++  def bot_suspended?
++    bot_suspended_at.present?
++  end
++
++  def suspended?
++    bot_suspended?
++  end
++
++  def bot_cooldown_active?
++    bot_cooldown_until.present? && bot_cooldown_until > Time.current
++  end
++
++  def bot_cooldown_remaining_seconds
++    return 0 unless bot_cooldown_active?
++
++    [ (bot_cooldown_until - Time.current).ceil, 0 ].max
++  end
++
++  # Checks whether a bot may post a message now, applying the flooding
++  # rules as a side effect. Returns :allowed, :cooldown, or :suspended.
++  # A rejected post that finds the bot already at the limit starts a
++  # cooldown; further attempts during that cooldown count towards
++  # suspension. Callers must only create the message when :allowed.
++  def attempt_bot_post
++    return :suspended if bot_suspended?
++
++    if bot_cooldown_active?
++      register_cooldown_attempt
++      return :cooldown
++    end
++
++    clear_expired_cooldown if bot_cooldown_until.present?
++
++    if messages.where("created_at >= ?", MESSAGE_WINDOW.ago).count >= MESSAGE_LIMIT
++      start_bot_cooldown
++      return :cooldown
++    end
++
++    :allowed
++  end
++
++  def record_webhook_success
++    return if bot_consecutive_webhook_failures.zero?
++
++    update!(bot_consecutive_webhook_failures: 0)
++  end
++
++  def record_webhook_failure
++    return if bot_suspended?
++
++    failures = bot_consecutive_webhook_failures + 1
++    if failures >= WEBHOOK_FAILURES_BEFORE_SUSPENSION
++      suspend_bot!(WEBHOOK_SUSPENSION_REASON)
++    else
++      update!(bot_consecutive_webhook_failures: failures)
++    end
++  end
++
++  def reactivate_bot!
++    update!(
++      bot_suspended_at: nil,
++      bot_suspension_reason: nil,
++      bot_cooldown_until: nil,
++      bot_cooldown_attempts: 0,
++      bot_consecutive_webhook_failures: 0
++    )
++  end
++
++  private
++    def register_cooldown_attempt
++      attempts = bot_cooldown_attempts + 1
++      if attempts >= COOLDOWN_ATTEMPTS_BEFORE_SUSPENSION
++        suspend_bot!(FLOODING_SUSPENSION_REASON)
++      else
++        update!(bot_cooldown_attempts: attempts)
++      end
++    end
++
++    def start_bot_cooldown
++      update!(bot_cooldown_until: COOLDOWN_DURATION.from_now, bot_cooldown_attempts: 0)
++    end
++
++    def clear_expired_cooldown
++      update!(bot_cooldown_until: nil, bot_cooldown_attempts: 0)
++    end
++
++    def suspend_bot!(reason)
++      update!(
++        bot_suspended_at: Time.current,
++        bot_suspension_reason: reason,
++        bot_consecutive_webhook_failures: 0
++      )
++    end
++end
+diff --git a/app/views/bots/_bot.html.erb b/app/views/bots/_bot.html.erb
+index 379fdfe..c511d17 100644
+--- a/app/views/bots/_bot.html.erb
++++ b/app/views/bots/_bot.html.erb
+@@ -6,8 +6,16 @@
+ 
+     <div class="min-width">
+       <div class="overflow-ellipsis fill-shade"><strong><%= bot.name %></strong></div>
++      <% if bot.bot_suspended? %>
++        <p>Suspended<%= " – #{bot.bot_suspension_reason}" if bot.bot_suspension_reason.present? %></p>
++      <% end %>
+     </div>
+ 
++    <% if bot.bot_suspended? && Current.user.administrator? %>
++      <%= button_to "Reactivate", reactivate_bot_path(bot), method: :post, class: "btn txt-small flex-item-no-shrink",
++            data: { turbo_confirm: "Are you sure you want to reactivate #{bot.name}?" } %>
++    <% end %>
++
+     <%= link_to "Edit #{bot.name}", edit_bot_path(bot), class: "btn txt-small flex-item-no-shrink" %>
+   </div>
+ 
+diff --git a/config/routes.rb b/config/routes.rb
+index bfd146e..69f037c 100644
+--- a/config/routes.rb
++++ b/config/routes.rb
+@@ -77,7 +77,11 @@ Rails.application.routes.draw do
+     end
+   end
+ 
+-  resources :bots, only: %i[ index new create edit update destroy ]
++  resources :bots, only: %i[ index new create edit update destroy ] do
++    member do
++      post :reactivate
++    end
++  end
+ 
+   post "rooms/:room_id/:bot_code/messages", to: "bots/messages#create", as: :bot_room_messages
+ 
+diff --git a/db/migrate/20261223130001_add_bot_suspension_and_rate_limit_fields_to_users.rb b/db/migrate/20261223130001_add_bot_suspension_and_rate_limit_fields_to_users.rb
+new file mode 100644
+index 0000000..045a5cd
+--- /dev/null
++++ b/db/migrate/20261223130001_add_bot_suspension_and_rate_limit_fields_to_users.rb
+@@ -0,0 +1,9 @@
++class AddBotSuspensionAndRateLimitFieldsToUsers < ActiveRecord::Migration[8.1]
++  def change
++    add_column :users, :bot_cooldown_until, :datetime
++    add_column :users, :bot_cooldown_attempts, :integer, null: false, default: 0
++    add_column :users, :bot_consecutive_webhook_failures, :integer, null: false, default: 0
++    add_column :users, :bot_suspended_at, :datetime
++    add_column :users, :bot_suspension_reason, :string
++  end
++end
+diff --git a/db/schema.rb b/db/schema.rb
+index 5a88e9f..916af58 100644
+--- a/db/schema.rb
++++ b/db/schema.rb
+@@ -10,7 +10,7 @@
+ #
+ # It's strongly recommended that you check this file into your version control system.
+ 
+-ActiveRecord::Schema[8.1].define(version: 2026_12_23_120001) do
++ActiveRecord::Schema[8.1].define(version: 2026_12_23_130001) do
+   create_table "accounts", force: :cascade do |t|
+     t.datetime "created_at", null: false
+     t.text "custom_styles"
+@@ -149,7 +149,12 @@ ActiveRecord::Schema[8.1].define(version: 2026_12_23_120001) do
+     t.text "bio"
+     t.boolean "bot", default: false, null: false
+     t.string "bot_code"
++    t.integer "bot_consecutive_webhook_failures", default: 0, null: false
++    t.integer "bot_cooldown_attempts", default: 0, null: false
++    t.datetime "bot_cooldown_until"
+     t.integer "bot_creator_id"
++    t.datetime "bot_suspended_at"
++    t.string "bot_suspension_reason"
+     t.datetime "created_at", null: false
+     t.string "email_address"
+     t.string "name", null: false
+diff --git a/docs/bots.md b/docs/bots.md
+index 598eff5..6f601cf 100644
+--- a/docs/bots.md
++++ b/docs/bots.md
+@@ -64,3 +64,19 @@ see/manage their own bots, administrators see all bots (`BotsController#visible_
+   addition to a room; direct rooms never trigger it. Note: `Bots::WebhookJob`
+   is called with a `Message` for mentions and with a `Room` for joins, and
+   guards on the bot still being a member of the room when it runs.
++- Misbehaving bots (`User::BotGuard`, fixed limits, no settings): a bot may
++  post at most 10 messages in any 10 seconds, counting both API posts and
++  webhook replies (counted from `Message` records for that creator). The
++  11th post is rejected and starts a 30-second cooldown
++  (`bot_cooldown_until`): the API returns `429` with `Retry-After`, and
++  webhook replies are not posted. Five further post attempts during the
++  same cooldown suspend the bot. Separately, any non-`2xx` webhook
++  response, timeout, or connection error counts as a failed delivery;
++  10 in a row suspend the bot, and a `2xx` delivery resets the count
++  (`bot_consecutive_webhook_failures`). A suspended bot
++  (`bot_suspended_at` + `bot_suspension_reason`) gets `403` from the API
++  and no webhooks, but keeps its rooms/messages and still counts towards
++  its owner's bot limit. It stays listed on the bots page as "Suspended"
++  with the reason, and only administrators can reactivate it from there
++  (`POST /bots/:id/reactivate`, with a confirmation) — reactivation
++  clears the suspension, cooldown, and failure counters.
+diff --git a/test/controllers/bots/messages_controller_test.rb b/test/controllers/bots/messages_controller_test.rb
+index 481fa66..60d0c68 100644
+--- a/test/controllers/bots/messages_controller_test.rb
++++ b/test/controllers/bots/messages_controller_test.rb
+@@ -66,4 +66,57 @@ class Bots::MessagesControllerTest < ActionDispatch::IntegrationTest
+ 
+     assert_response :unauthorized
+   end
++
++  test "11th message in 10 seconds is rejected with 429 and Retry-After, starting a cooldown" do
++    10.times { |i| post bot_room_messages_url(room_id: @room, bot_code: @bot.bot_code), params: "Message #{i}" }
++    assert_response :created
++
++    assert_no_difference -> { @room.messages.count } do
++      post bot_room_messages_url(room_id: @room, bot_code: @bot.bot_code), params: "Too many"
++    end
++
++    assert_response :too_many_requests
++    retry_after = response.headers["Retry-After"].to_i
++    assert_operator retry_after, :>, 0
++    assert_operator retry_after, :<=, 30
++  end
++
++  test "posting again during cooldown is 429, and five more attempts suspend the bot" do
++    11.times { post bot_room_messages_url(room_id: @room, bot_code: @bot.bot_code), params: "Flood" }
++    assert_response :too_many_requests
++    assert_not @bot.reload.bot_suspended?
++
++    5.times do
++      post bot_room_messages_url(room_id: @room, bot_code: @bot.bot_code), params: "Still flooding"
++      assert_response :too_many_requests
++    end
++
++    assert @bot.reload.bot_suspended?
++    assert_includes @bot.bot_suspension_reason, "Rate limit"
++
++    post bot_room_messages_url(room_id: @room, bot_code: @bot.bot_code), params: "Suspended"
++    assert_response :forbidden
++  end
++
++  test "bot can post again after the cooldown expires" do
++    11.times { post bot_room_messages_url(room_id: @room, bot_code: @bot.bot_code), params: "Flood" }
++    assert_response :too_many_requests
++
++    travel 31.seconds do
++      post bot_room_messages_url(room_id: @room, bot_code: @bot.bot_code), params: "Back"
++      assert_response :created
++    end
++  end
++
++  test "suspended bot gets 403 and keeps its messages" do
++    post bot_room_messages_url(room_id: @room, bot_code: @bot.bot_code), params: "Hello"
++    assert_response :created
++    @bot.update!(bot_suspended_at: Time.current, bot_suspension_reason: "Rate limit exceeded: too many messages posted")
++
++    assert_no_difference -> { @room.messages.count } do
++      post bot_room_messages_url(room_id: @room, bot_code: @bot.bot_code), params: "Hello again"
++    end
++    assert_response :forbidden
++    assert_equal 1, @room.messages.where(creator: @bot).count
++  end
+ end
+diff --git a/test/controllers/bots_controller_test.rb b/test/controllers/bots_controller_test.rb
+index a8edfb1..9b5ac21 100644
+--- a/test/controllers/bots_controller_test.rb
++++ b/test/controllers/bots_controller_test.rb
+@@ -196,4 +196,46 @@ class BotsControllerTest < ActionDispatch::IntegrationTest
+     patch bot_url(@other_bot), params: { user: { name: "Hacked" } }
+     assert_response :not_found
+   end
++
++  test "suspended bots are listed with Suspended and the reason, and only administrators see Reactivate" do
++    bot = User.create!(name: "Suspended Bot", bot: true, bot_creator: users(:jz))
++    bot.update!(bot_suspended_at: Time.current, bot_suspension_reason: "Rate limit exceeded: too many messages posted")
++
++    get bots_url
++    assert_response :success
++    assert_select "li", text: /Suspended Bot/
++    assert_select "li", text: /Suspended/
++    assert_select "li", text: /Rate limit exceeded/
++    assert_select "button", text: "Reactivate", count: 0
++
++    sign_in :david
++    get bots_url
++    assert_response :success
++    assert_select "button", text: "Reactivate"
++  end
++
++  test "administrator can reactivate a suspended bot, clearing the suspension and counters" do
++    bot = User.create!(name: "Suspended Bot", bot: true, bot_creator: users(:jz))
++    bot.update!(bot_suspended_at: Time.current, bot_suspension_reason: "Too many consecutive failed webhook deliveries",
++      bot_consecutive_webhook_failures: 10, bot_cooldown_until: 30.seconds.from_now)
++    sign_in :david
++
++    post reactivate_bot_url(bot)
++
++    assert_redirected_to bots_url
++    bot.reload
++    assert_not bot.bot_suspended?
++    assert_nil bot.bot_suspension_reason
++    assert_nil bot.bot_cooldown_until
++    assert_equal 0, bot.bot_consecutive_webhook_failures
++  end
++
++  test "non-administrators cannot reactivate a bot" do
++    bot = User.create!(name: "Suspended Bot", bot: true, bot_creator: users(:jz))
++    bot.update!(bot_suspended_at: Time.current, bot_suspension_reason: "Rate limit exceeded: too many messages posted")
++
++    post reactivate_bot_url(bot)
++    assert_response :forbidden
++    assert bot.reload.bot_suspended?
++  end
+ end
+diff --git a/test/jobs/bots/webhook_job_test.rb b/test/jobs/bots/webhook_job_test.rb
+index c6dc09a..f80922b 100644
+--- a/test/jobs/bots/webhook_job_test.rb
++++ b/test/jobs/bots/webhook_job_test.rb
+@@ -233,6 +233,57 @@ class Bots::WebhookJobTest < ActiveSupport::TestCase
+     assert_includes @bot.rooms, @room
+   end
+ 
++  test "ten consecutive failed webhook deliveries suspend the bot" do
++    stub_request(:post, "https://hooks.example.com/deploy").to_return(status: 500)
++
++    9.times { Bots::WebhookJob.perform_now(@bot, @room) }
++    assert_not @bot.reload.bot_suspended?
++
++    Bots::WebhookJob.perform_now(@bot, @room)
++    assert @bot.reload.bot_suspended?
++    assert_includes @bot.bot_suspension_reason, "webhook"
++  end
++
++  test "a successful webhook delivery resets the consecutive failure count" do
++    stub_request(:post, "https://hooks.example.com/deploy").to_return(status: 500)
++    9.times { Bots::WebhookJob.perform_now(@bot, @room) }
++    assert_equal 9, @bot.reload.bot_consecutive_webhook_failures
++
++    stub_request(:post, "https://hooks.example.com/deploy").to_return(status: 204)
++    Bots::WebhookJob.perform_now(@bot, @room)
++    assert_equal 0, @bot.reload.bot_consecutive_webhook_failures
++
++    stub_request(:post, "https://hooks.example.com/deploy").to_return(status: 500)
++    9.times { Bots::WebhookJob.perform_now(@bot, @room) }
++    assert_not @bot.reload.bot_suspended?
++  end
++
++  test "a webhook timeout counts as a failed delivery" do
++    stub_request(:post, "https://hooks.example.com/deploy").to_raise(Net::ReadTimeout)
++
++    Bots::WebhookJob.perform_now(@bot, @room)
++    assert_equal 1, @bot.reload.bot_consecutive_webhook_failures
++  end
++
++  test "a suspended bot receives no webhooks" do
++    @bot.update!(bot_suspended_at: Time.current, bot_suspension_reason: "Too many consecutive failed webhook deliveries")
++    stub_request(:post, "https://hooks.example.com/deploy").to_return(status: 204)
++
++    Bots::WebhookJob.perform_now(@bot, @room)
++    assert_not_requested(:post, "https://hooks.example.com/deploy")
++  end
++
++  test "webhook replies count towards the posting limit and are not posted during a cooldown" do
++    10.times { |i| @room.messages.create!(body: "Flood #{i}", client_message_id: "flood-#{i}", creator: @bot) }
++    stub_request(:post, "https://hooks.example.com/deploy").to_return(
++      status: 200, body: "Should not be posted", headers: { "Content-Type" => "text/plain" })
++
++    assert_no_difference -> { @room.messages.count } do
++      Bots::WebhookJob.perform_now(@bot, @room)
++    end
++    assert @bot.reload.bot_cooldown_until.present?
++  end
++
+   private
+     def mention_attachment_for_bot
+       attachment_body = ApplicationController.render partial: "users/mention", locals: { user: @bot }
