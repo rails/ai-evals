@@ -1,0 +1,1604 @@
+diff --git a/app/jobs/storage/materialize_job.rb b/app/jobs/storage/materialize_job.rb
+new file mode 100644
+index 0000000..9458999
+--- /dev/null
++++ b/app/jobs/storage/materialize_job.rb
+@@ -0,0 +1,8 @@
++class Storage::MaterializeJob < ApplicationJob
++  queue_as :backend
++  discard_on ActiveJob::DeserializationError
++
++  def perform(account)
++    account.materialize_storage_now
++  end
++end
+diff --git a/app/jobs/storage/reconcile_job.rb b/app/jobs/storage/reconcile_job.rb
+new file mode 100644
+index 0000000..54e42b8
+--- /dev/null
++++ b/app/jobs/storage/reconcile_job.rb
+@@ -0,0 +1,8 @@
++class Storage::ReconcileJob < ApplicationJob
++  queue_as :backend
++  discard_on ActiveJob::DeserializationError
++
++  def perform(account)
++    account.reconcile_storage_now
++  end
++end
+diff --git a/app/models/account.rb b/app/models/account.rb
+index 18d4f42..f6739d7 100644
+--- a/app/models/account.rb
++++ b/app/models/account.rb
+@@ -1,5 +1,5 @@
+ class Account < ApplicationRecord
+-  include Cancellable, Entropic, Incineratable, MultiTenantable, Searchable, Seedeable
++  include Cancellable, Entropic, Incineratable, MultiTenantable, Searchable, Seedeable, Storable
+ 
+   has_one :join_code, dependent: :destroy
+   has_many :users, dependent: :destroy
+diff --git a/app/models/account/import.rb b/app/models/account/import.rb
+index feb41c4..9deb58b 100644
+--- a/app/models/account/import.rb
++++ b/app/models/account/import.rb
+@@ -49,6 +49,7 @@ class Account::Import < ApplicationRecord
+ 
+     add_importer_to_all_access_boards
+     reconcile_cards_count
++    reconcile_storage
+ 
+     mark_completed
+   rescue Account::DataTransfer::RecordSet::ConflictError => e
+@@ -82,6 +83,10 @@ class Account::Import < ApplicationRecord
+       account.update_column :cards_count, [ account.cards_count, account.cards.maximum(:number).to_i ].max
+     end
+ 
++    def reconcile_storage
++      account.reconcile_storage_later
++    end
++
+     def add_importer_to_all_access_boards
+       importer = account.users.find_by!(identity: identity)
+ 
+@@ -89,5 +94,4 @@ class Account::Import < ApplicationRecord
+         board.accesses.grant_to(importer)
+       end
+     end
+-
+ end
+diff --git a/app/models/account/storable.rb b/app/models/account/storable.rb
+new file mode 100644
+index 0000000..8fd8a99
+--- /dev/null
++++ b/app/models/account/storable.rb
+@@ -0,0 +1,369 @@
++module Account::Storable
++  extend ActiveSupport::Concern
++
++  MATERIALIZE_BATCH_SIZE = 500
++
++  included do
++    has_many :storage_entries, class_name: "Storage::Entry"
++    has_many :storage_totals, class_name: "Storage::Total"
++    has_one :storage_total, as: :owner, class_name: "Storage::Total"
++
++    around_destroy :suppress_storage_tracking
++    after_destroy :cleanup_storage_records
++  end
++
++  def bytes_used
++    Storage::Total.bytes_used_for(self)
++  end
++
++  def materialize_storage_later
++    Current.with_account(self) do
++      Storage::MaterializeJob.perform_later(self)
++    end
++  end
++
++  def materialize_storage_now
++    return unless storage_entries.exists?
++
++    account_total = Storage::Total.ensure_for(self, account_id: id)
++
++    loop do
++      processed = account_total.with_lock do
++        materialize_storage_batch(account_total)
++      end
++
++      break if processed < MATERIALIZE_BATCH_SIZE
++    end
++  end
++
++  def reconcile_storage_later
++    Current.with_account(self) do
++      Storage::ReconcileJob.perform_later(self)
++    end
++  end
++
++  def reconcile_storage_now
++    account_total = Storage::Total.ensure_for(self, account_id: id)
++
++    account_total.with_lock do
++      locked_entry_ids = storage_entries.lock.pluck(:id)
++      rebuild_storage_totals(account_total)
++      delete_storage_entries(locked_entry_ids)
++    end
++  end
++
++  private
++    def suppress_storage_tracking(&block)
++      Storage.suppressing_tracking(&block)
++    end
++
++    def cleanup_storage_records
++      Storage::Entry.where(account_id: id).delete_all
++      Storage::Total.where(account_id: id).delete_all
++    end
++
++    def materialize_storage_batch(account_total)
++      entries = storage_entries.order(:id).limit(MATERIALIZE_BATCH_SIZE).lock.to_a
++
++      if entries.any?
++        apply_storage_entries(account_total, entries)
++        Storage::Entry.where(account_id: id, id: entries.map(&:id)).delete_all
++        entries.size
++      else
++        0
++      end
++    end
++
++    def apply_storage_entries(account_total, entries)
++      card_deltas, board_own_deltas = partition_entry_deltas(entries)
++      totals_to_upsert = []
++      total_ids_to_delete = []
++      now = Time.current
++
++      board_deltas = process_card_storage_deltas(card_deltas, totals_to_upsert, total_ids_to_delete, now)
++      account_delta = process_board_storage_deltas(board_deltas, board_own_deltas, card_deltas.keys, totals_to_upsert, total_ids_to_delete, now)
++
++      persist_storage_total_changes(totals_to_upsert, total_ids_to_delete)
++      update_account_storage_total(account_total, account_delta)
++    end
++
++    def partition_entry_deltas(entries)
++      card_deltas = Hash.new(0)
++      board_own_deltas = Hash.new(0)
++
++      entries.each do |entry|
++        if entry.card_id
++          card_deltas[entry.card_id] += entry.delta
++        elsif entry.board_id
++          board_own_deltas[entry.board_id] += entry.delta
++        end
++      end
++
++      [ card_deltas, board_own_deltas ]
++    end
++
++    def process_card_storage_deltas(card_deltas, totals_to_upsert, total_ids_to_delete, now)
++      board_deltas = Hash.new(0)
++      return board_deltas if card_deltas.empty?
++
++      card_ids = card_deltas.keys
++      card_totals = storage_totals.where(owner_type: "Card", owner_id: card_ids).index_by(&:owner_id)
++      current_card_boards = cards.where(id: card_ids).pluck(:id, :board_id).to_h
++
++      card_deltas.each do |card_id, delta|
++        card_total = card_totals[card_id]
++        old_bytes = card_total&.bytes_used || 0
++        old_board_id = card_total&.board_id
++        current_board_id = current_card_boards[card_id]
++
++        if current_board_id
++          new_bytes = [ old_bytes + delta, 0 ].max
++
++          if old_board_id == current_board_id
++            board_deltas[current_board_id] += new_bytes - old_bytes
++          else
++            board_deltas[old_board_id] -= old_bytes if old_board_id
++            board_deltas[current_board_id] += new_bytes
++          end
++
++          if new_bytes > 0
++            if card_total.nil? || card_total.bytes_used != new_bytes || card_total.board_id != current_board_id
++              totals_to_upsert << build_storage_total_attributes(
++                existing: card_total,
++                owner_type: "Card",
++                owner_id: card_id,
++                board_id: current_board_id,
++                own_bytes: 0,
++                bytes_used: new_bytes,
++                now: now
++              )
++            end
++          elsif card_total
++            total_ids_to_delete << card_total.id
++          end
++        else
++          board_deltas[old_board_id] -= old_bytes if old_board_id && old_bytes > 0
++          total_ids_to_delete << card_total.id if card_total
++        end
++      end
++
++      board_deltas
++    end
++
++    def process_board_storage_deltas(board_deltas, board_own_deltas, processed_card_ids, totals_to_upsert, total_ids_to_delete, now)
++      board_ids = board_deltas.keys | board_own_deltas.keys
++      return 0 if board_ids.empty?
++
++      board_totals = storage_totals.where(owner_type: "Board", owner_id: board_ids).index_by(&:owner_id)
++      existing_board_ids = boards.where(id: board_ids).ids.to_set
++      account_delta = 0
++
++      board_ids.each do |board_id|
++        board_total = board_totals[board_id]
++        old_own_bytes = board_total&.own_bytes || 0
++        old_total_bytes = board_total&.bytes_used || 0
++        board_exists = existing_board_ids.include?(board_id)
++
++        if board_exists
++          new_own_bytes = [ old_own_bytes + board_own_deltas[board_id], 0 ].max
++          orphaned_cards_bytes = 0
++        else
++          new_own_bytes = 0
++          orphaned_cards_bytes = cleanup_destroyed_board_cards(board_id, processed_card_ids, total_ids_to_delete)
++        end
++
++        own_diff = new_own_bytes - old_own_bytes
++        total_diff = board_deltas[board_id] + own_diff - orphaned_cards_bytes
++        new_total_bytes = [ old_total_bytes + total_diff, 0 ].max
++        account_delta += new_total_bytes - old_total_bytes
++
++        if new_total_bytes > 0
++          if board_total.nil? || board_total.bytes_used != new_total_bytes || board_total.own_bytes != new_own_bytes
++            totals_to_upsert << build_storage_total_attributes(
++              existing: board_total,
++              owner_type: "Board",
++              owner_id: board_id,
++              board_id: nil,
++              own_bytes: new_own_bytes,
++              bytes_used: new_total_bytes,
++              now: now
++            )
++          end
++        elsif board_total
++          total_ids_to_delete << board_total.id
++        end
++      end
++
++      account_delta
++    end
++
++    def cleanup_destroyed_board_cards(board_id, processed_card_ids, total_ids_to_delete)
++      orphaned = storage_totals
++        .where(owner_type: "Card", board_id: board_id)
++        .where.not(owner_id: cards.select(:id))
++      orphaned = orphaned.where.not(owner_id: processed_card_ids) if processed_card_ids.any?
++
++      rows = orphaned.pluck(:id, :bytes_used)
++      total_ids_to_delete.concat(rows.map(&:first))
++      rows.sum(&:second)
++    end
++
++    def build_storage_total_attributes(existing:, owner_type:, owner_id:, board_id:, own_bytes:, bytes_used:, now:)
++      {
++        id: existing&.id || ActiveRecord::Type::Uuid.generate,
++        account_id: id,
++        owner_type: owner_type,
++        owner_id: owner_id,
++        board_id: board_id,
++        own_bytes: own_bytes,
++        bytes_used: bytes_used,
++        created_at: existing&.created_at || now,
++        updated_at: now
++      }
++    end
++
++    def persist_storage_total_changes(totals_to_upsert, total_ids_to_delete)
++      Storage::Total.where(account_id: id, id: total_ids_to_delete).delete_all if total_ids_to_delete.any?
++      Storage::Total.upsert_all(totals_to_upsert) if totals_to_upsert.any?
++    end
++
++    def update_account_storage_total(account_total, account_delta)
++      new_bytes = [ account_total.bytes_used + account_delta, 0 ].max
++      account_total.update!(bytes_used: new_bytes) if account_total.bytes_used != new_bytes
++    end
++
++    def rebuild_storage_totals(account_total)
++      board_own_bytes = calculate_board_own_bytes
++      card_bytes = calculate_card_bytes
++      board_card_bytes = Hash.new(0)
++      rows_to_insert = []
++      now = Time.current
++
++      card_bytes.each do |(card_id, board_id), bytes|
++        next unless bytes > 0
++
++        board_card_bytes[board_id] += bytes
++        rows_to_insert << build_storage_total_attributes(
++          existing: nil,
++          owner_type: "Card",
++          owner_id: card_id,
++          board_id: board_id,
++          own_bytes: 0,
++          bytes_used: bytes,
++          now: now
++        )
++      end
++
++      (board_own_bytes.keys | board_card_bytes.keys).each do |board_id|
++        own = board_own_bytes[board_id] || 0
++        total = own + board_card_bytes[board_id]
++        next unless total > 0
++
++        rows_to_insert << build_storage_total_attributes(
++          existing: nil,
++          owner_type: "Board",
++          owner_id: board_id,
++          board_id: nil,
++          own_bytes: own,
++          bytes_used: total,
++          now: now
++        )
++      end
++
++      Storage::Total.where(account_id: id).where.not(owner_type: "Account").delete_all
++      rows_to_insert.each_slice(MATERIALIZE_BATCH_SIZE) do |batch|
++        Storage::Total.insert_all!(batch)
++      end
++
++      total_account_bytes = board_own_bytes.values.sum + board_card_bytes.values.sum
++      account_total.update!(bytes_used: total_account_bytes)
++    end
++
++    def calculate_board_own_bytes
++      ActiveStorage::Attachment
++        .joins(:blob)
++        .joins("INNER JOIN action_text_rich_texts ON action_text_rich_texts.id = active_storage_attachments.record_id")
++        .joins("INNER JOIN boards ON boards.id = action_text_rich_texts.record_id")
++        .where(
++          account_id: id,
++          record_type: "ActionText::RichText",
++          name: "embeds",
++          action_text_rich_texts: { account_id: id, record_type: "Board", name: "public_description" },
++          boards: { account_id: id }
++        )
++        .group("boards.id")
++        .sum("active_storage_blobs.byte_size")
++    end
++
++    def calculate_card_bytes
++      totals = Hash.new(0)
++
++      [ calculate_card_image_bytes, calculate_card_description_bytes, calculate_comment_body_bytes ].each do |source|
++        source.each do |key, bytes|
++          totals[key] += bytes
++        end
++      end
++
++      totals
++    end
++
++    def calculate_card_image_bytes
++      ActiveStorage::Attachment
++        .joins(:blob)
++        .joins("INNER JOIN cards ON cards.id = active_storage_attachments.record_id")
++        .joins("INNER JOIN boards ON boards.id = cards.board_id")
++        .where(
++          account_id: id,
++          record_type: "Card",
++          name: "image",
++          cards: { account_id: id },
++          boards: { account_id: id }
++        )
++        .group("cards.id", "cards.board_id")
++        .sum("active_storage_blobs.byte_size")
++    end
++
++    def calculate_card_description_bytes
++      ActiveStorage::Attachment
++        .joins(:blob)
++        .joins("INNER JOIN action_text_rich_texts ON action_text_rich_texts.id = active_storage_attachments.record_id")
++        .joins("INNER JOIN cards ON cards.id = action_text_rich_texts.record_id")
++        .joins("INNER JOIN boards ON boards.id = cards.board_id")
++        .where(
++          account_id: id,
++          record_type: "ActionText::RichText",
++          name: "embeds",
++          action_text_rich_texts: { account_id: id, record_type: "Card", name: "description" },
++          cards: { account_id: id },
++          boards: { account_id: id }
++        )
++        .group("cards.id", "cards.board_id")
++        .sum("active_storage_blobs.byte_size")
++    end
++
++    def calculate_comment_body_bytes
++      ActiveStorage::Attachment
++        .joins(:blob)
++        .joins("INNER JOIN action_text_rich_texts ON action_text_rich_texts.id = active_storage_attachments.record_id")
++        .joins("INNER JOIN comments ON comments.id = action_text_rich_texts.record_id")
++        .joins("INNER JOIN cards ON cards.id = comments.card_id")
++        .joins("INNER JOIN boards ON boards.id = cards.board_id")
++        .where(
++          account_id: id,
++          record_type: "ActionText::RichText",
++          name: "embeds",
++          action_text_rich_texts: { account_id: id, record_type: "Comment", name: "body" },
++          comments: { account_id: id },
++          cards: { account_id: id },
++          boards: { account_id: id }
++        )
++        .group("cards.id", "cards.board_id")
++        .sum("active_storage_blobs.byte_size")
++    end
++
++    def delete_storage_entries(entry_ids)
++      entry_ids.each_slice(MATERIALIZE_BATCH_SIZE) do |batch_ids|
++        Storage::Entry.where(account_id: id, id: batch_ids).delete_all
++      end
++    end
++end
+diff --git a/app/models/board.rb b/app/models/board.rb
+index 9f1bcd5..71249ad 100644
+--- a/app/models/board.rb
++++ b/app/models/board.rb
+@@ -1,5 +1,5 @@
+ class Board < ApplicationRecord
+-  include Accessible, AutoPostponing, Broadcastable, Cards, Entropic, Filterable, Publishable, Triageable
++  include Accessible, AutoPostponing, Broadcastable, Cards, Entropic, Filterable, Publishable, Storable, Triageable
+ 
+   belongs_to :creator, class_name: "User", default: -> { Current.user }
+   belongs_to :account, default: -> { creator.account }
+diff --git a/app/models/board/storable.rb b/app/models/board/storable.rb
+new file mode 100644
+index 0000000..50d7bc2
+--- /dev/null
++++ b/app/models/board/storable.rb
+@@ -0,0 +1,20 @@
++module Board::Storable
++  extend ActiveSupport::Concern
++
++  included do
++    has_one :storage_total, as: :owner, class_name: "Storage::Total"
++
++    after_destroy :track_storage_board_destruction
++  end
++
++  def bytes_used
++    Storage::Total.bytes_used_for(self)
++  end
++
++  private
++    def track_storage_board_destruction
++      if !Storage.tracking_suppressed? && Storage::Total.exists?(owner_type: "Board", owner_id: id)
++        Storage::Entry.record(account_id: account_id, board_id: id, delta: 0)
++      end
++    end
++end
+diff --git a/app/models/card.rb b/app/models/card.rb
+index 19c3fc2..c5f0d32 100644
+--- a/app/models/card.rb
++++ b/app/models/card.rb
+@@ -1,7 +1,7 @@
+ class Card < ApplicationRecord
+   include Accessible, Assignable, Attachments, Broadcastable, Closeable, Colored, Commentable,
+     Entropic, Eventable, Exportable, Golden, Mentions, Multistep, Pinnable, Postponable, Promptable,
+-    Readable, Searchable, Stallable, Statuses, Taggable, Triageable, Watchable
++    Readable, Searchable, Stallable, Statuses, Storable, Taggable, Triageable, Watchable
+ 
+   belongs_to :account, default: -> { board.account }
+   belongs_to :board
+diff --git a/app/models/card/storable.rb b/app/models/card/storable.rb
+new file mode 100644
+index 0000000..dd76396
+--- /dev/null
++++ b/app/models/card/storable.rb
+@@ -0,0 +1,21 @@
++module Card::Storable
++  extend ActiveSupport::Concern
++
++  included do
++    has_one :storage_total, as: :owner, class_name: "Storage::Total"
++
++    after_update :track_storage_board_change, if: :saved_change_to_board_id?
++    after_destroy :track_storage_card_destruction
++  end
++
++  private
++    def track_storage_board_change
++      Storage::Entry.record(account_id: account_id, card_id: id, delta: 0)
++    end
++
++    def track_storage_card_destruction
++      if !Storage.tracking_suppressed? && Storage::Total.exists?(owner_type: "Card", owner_id: id)
++        Storage::Entry.record(account_id: account_id, card_id: id, delta: 0)
++      end
++    end
++end
+diff --git a/app/models/storage.rb b/app/models/storage.rb
+new file mode 100644
+index 0000000..4e5e846
+--- /dev/null
++++ b/app/models/storage.rb
+@@ -0,0 +1,21 @@
++module Storage
++  thread_mattr_accessor :tracking_suppressed, default: false
++
++  class << self
++    def table_name_prefix
++      "storage_"
++    end
++
++    def suppressing_tracking
++      previous = tracking_suppressed
++      self.tracking_suppressed = true
++      yield
++    ensure
++      self.tracking_suppressed = previous
++    end
++
++    def tracking_suppressed?
++      tracking_suppressed
++    end
++  end
++end
+diff --git a/app/models/storage/attachment_tracking.rb b/app/models/storage/attachment_tracking.rb
+new file mode 100644
+index 0000000..cc9e72a
+--- /dev/null
++++ b/app/models/storage/attachment_tracking.rb
+@@ -0,0 +1,83 @@
++module Storage::AttachmentTracking
++  extend ActiveSupport::Concern
++
++  included do
++    after_create :track_storage_addition
++  end
++
++  def delete
++    if persisted?
++      transaction { super }
++    else
++      super
++    end
++  end
++
++  private
++    def _delete_row
++      target = storage_target unless Storage.tracking_suppressed?
++      byte_size = storage_byte_size if target
++
++      super.tap do |rows_deleted|
++        if rows_deleted > 0 && target && byte_size && byte_size > 0
++          Storage::Entry.record(**target, delta: -byte_size)
++        end
++      end
++    end
++
++    def track_storage_addition
++      return if Storage.tracking_suppressed?
++
++      if (target = storage_target) && (byte_size = storage_byte_size) && byte_size > 0
++        Storage::Entry.record(**target, delta: byte_size)
++      end
++    end
++
++    def storage_target
++      case [ record_type, name ]
++      when [ "Card", "image" ]
++        { account_id: account_id, card_id: record_id }
++      when [ "ActionText::RichText", "embeds" ]
++        rich_text_storage_target
++      end
++    end
++
++    def rich_text_storage_target
++      return unless rich_text = storage_rich_text_record
++
++      case [ rich_text.record_type, rich_text.name ]
++      when [ "Board", "public_description" ]
++        { account_id: rich_text.account_id, board_id: rich_text.record_id }
++      when [ "Card", "description" ]
++        { account_id: rich_text.account_id, card_id: rich_text.record_id }
++      when [ "Comment", "body" ]
++        if card_id = comment_card_id_for(rich_text)
++          { account_id: rich_text.account_id, card_id: card_id }
++        end
++      end
++    end
++
++    def storage_rich_text_record
++      if association(:record).loaded?
++        record
++      else
++        ActionText::RichText.select(:id, :account_id, :record_type, :record_id, :name).find_by(id: record_id)
++      end
++    end
++
++    def comment_card_id_for(rich_text)
++      if rich_text.association(:record).loaded?
++        rich_text.record&.card_id
++      else
++        Comment.where(id: rich_text.record_id).pick(:card_id)
++      end
++    end
++
++    def storage_byte_size
++      if association(:blob).loaded?
++        blob&.byte_size
++      else
++        ActiveStorage::Blob.where(id: blob_id).pick(:byte_size)
++      end
++    end
++end
+diff --git a/app/models/storage/detach_many_tracking.rb b/app/models/storage/detach_many_tracking.rb
+new file mode 100644
+index 0000000..f114db8
+--- /dev/null
++++ b/app/models/storage/detach_many_tracking.rb
+@@ -0,0 +1,10 @@
++module Storage::DetachManyTracking
++  def detach
++    if attachments.any?
++      ActiveStorage::Attachment.transaction do
++        attachments.each(&:delete)
++      end
++      record.attachment_changes.delete(name)
++    end
++  end
++end
+diff --git a/app/models/storage/entry.rb b/app/models/storage/entry.rb
+new file mode 100644
+index 0000000..68a90fd
+--- /dev/null
++++ b/app/models/storage/entry.rb
+@@ -0,0 +1,39 @@
++class Storage::Entry < ApplicationRecord
++  thread_mattr_accessor :scheduled_transactions
++
++  belongs_to :account
++
++  after_create :schedule_materialization
++
++  class << self
++    def record(account_id:, delta:, board_id: nil, card_id: nil)
++      unless Storage.tracking_suppressed?
++        create!(account_id: account_id, board_id: board_id, card_id: card_id, delta: delta)
++      end
++    end
++
++    def enqueue_materialization_for(target_account_id)
++      target_account = if Current.account&.id == target_account_id
++        Current.account
++      else
++        Account.find_by(id: target_account_id)
++      end
++
++      target_account&.materialize_storage_later
++    end
++  end
++
++  private
++    def schedule_materialization
++      transaction = self.class.connection.current_transaction
++      scheduled = (self.class.scheduled_transactions ||= ObjectSpace::WeakMap.new)
++      accounts = (scheduled[transaction] ||= Set.new)
++
++      if accounts.add?(account_id)
++        target_account_id = account_id
++        transaction.after_commit do
++          Storage::Entry.enqueue_materialization_for(target_account_id)
++        end
++      end
++    end
++end
+diff --git a/app/models/storage/total.rb b/app/models/storage/total.rb
+new file mode 100644
+index 0000000..9c73f5f
+--- /dev/null
++++ b/app/models/storage/total.rb
+@@ -0,0 +1,38 @@
++class Storage::Total < ApplicationRecord
++  belongs_to :account
++  belongs_to :owner, polymorphic: true
++
++  class << self
++    def bytes_used_for(owner)
++      where(owner: owner).pick(:bytes_used) || 0
++    end
++
++    def ensure_for(owner, account_id: owner.account_id)
++      find_by(owner: owner) || create_uniquely_for(owner, account_id: account_id)
++    end
++
++    private
++      def create_uniquely_for(owner, account_id:)
++        now = Time.current
++        attributes = {
++          id: ActiveRecord::Type::Uuid.generate,
++          account_id: account_id,
++          owner_type: owner.class.base_class.name,
++          owner_id: owner.id,
++          board_id: nil,
++          own_bytes: 0,
++          bytes_used: 0,
++          created_at: now,
++          updated_at: now
++        }
++
++        if connection.supports_insert_conflict_target?
++          insert(attributes, unique_by: %i[ owner_type owner_id ])
++        else
++          insert(attributes)
++        end
++
++        find_by!(owner: owner)
++      end
++  end
++end
+diff --git a/config/initializers/action_text.rb b/config/initializers/action_text.rb
+index 6bbdb3e..c8674eb 100644
+--- a/config/initializers/action_text.rb
++++ b/config/initializers/action_text.rb
+@@ -10,6 +10,10 @@ module ActionText
+             attachable.variant variant_name, **variant_options, process: :immediately
+           end
+         end
++
++        before_validation do
++          self.embeds = [] if body_changed? && body.blank?
++        end
+       end
+ 
+       def accessible_to?(user)
+diff --git a/config/initializers/active_storage.rb b/config/initializers/active_storage.rb
+index f85a27a..782c175 100644
+--- a/config/initializers/active_storage.rb
++++ b/config/initializers/active_storage.rb
+@@ -4,6 +4,11 @@ ActiveSupport.on_load(:active_storage_blob) do
+   end
+ end
+ 
++ActiveSupport.on_load(:active_storage_attachment) do
++  include Storage::AttachmentTracking
++  ActiveStorage::Attached::Changes::DetachMany.prepend Storage::DetachManyTracking
++end
++
+ ActiveSupport.on_load(:action_text_content) do
+   # Install our extensions after ActionText::Engine's
+   ActiveSupport.on_load(:active_storage_blob) do
+diff --git a/db/migrate/20261222153000_create_storage_tables.rb b/db/migrate/20261222153000_create_storage_tables.rb
+new file mode 100644
+index 0000000..2d7126a
+--- /dev/null
++++ b/db/migrate/20261222153000_create_storage_tables.rb
+@@ -0,0 +1,27 @@
++class CreateStorageTables < ActiveRecord::Migration[8.2]
++  def change
++    create_table :storage_entries, id: :uuid do |t|
++      t.uuid :account_id, null: false
++      t.uuid :board_id
++      t.uuid :card_id
++      t.bigint :delta, null: false
++      t.datetime :created_at, null: false
++
++      t.index [ :account_id, :id ]
++    end
++
++    create_table :storage_totals, id: :uuid do |t|
++      t.uuid :account_id, null: false
++      t.string :owner_type, null: false
++      t.uuid :owner_id, null: false
++      t.uuid :board_id
++      t.bigint :own_bytes, default: 0, null: false
++      t.bigint :bytes_used, default: 0, null: false
++      t.timestamps
++
++      t.index :account_id
++      t.index :board_id
++      t.index [ :owner_type, :owner_id ], unique: true
++    end
++  end
++end
+diff --git a/db/schema.rb b/db/schema.rb
+index 81a3526..7c98123 100644
+--- a/db/schema.rb
++++ b/db/schema.rb
+@@ -10,7 +10,7 @@
+ #
+ # It's strongly recommended that you check this file into your version control system.
+ 
+-ActiveRecord::Schema[8.2].define(version: 2026_07_09_120000) do
++ActiveRecord::Schema[8.2].define(version: 2026_12_22_153000) do
+   create_table "accesses", id: :uuid, charset: "utf8mb4", collation: "utf8mb4_0900_ai_ci", force: :cascade do |t|
+     t.datetime "accessed_at"
+     t.uuid "account_id", null: false
+@@ -731,6 +731,29 @@ ActiveRecord::Schema[8.2].define(version: 2026_07_09_120000) do
+     t.index ["card_id"], name: "index_steps_on_card_id"
+   end
+ 
++  create_table "storage_entries", id: :uuid, charset: "utf8mb4", collation: "utf8mb4_0900_ai_ci", force: :cascade do |t|
++    t.uuid "account_id", null: false
++    t.uuid "board_id"
++    t.uuid "card_id"
++    t.datetime "created_at", null: false
++    t.bigint "delta", null: false
++    t.index ["account_id", "id"], name: "index_storage_entries_on_account_id_and_id"
++  end
++
++  create_table "storage_totals", id: :uuid, charset: "utf8mb4", collation: "utf8mb4_0900_ai_ci", force: :cascade do |t|
++    t.uuid "account_id", null: false
++    t.uuid "board_id"
++    t.bigint "bytes_used", default: 0, null: false
++    t.datetime "created_at", null: false
++    t.bigint "own_bytes", default: 0, null: false
++    t.uuid "owner_id", null: false
++    t.string "owner_type", null: false
++    t.datetime "updated_at", null: false
++    t.index ["account_id"], name: "index_storage_totals_on_account_id"
++    t.index ["board_id"], name: "index_storage_totals_on_board_id"
++    t.index ["owner_type", "owner_id"], name: "index_storage_totals_on_owner_type_and_owner_id", unique: true
++  end
++
+   create_table "taggings", id: :uuid, charset: "utf8mb4", collation: "utf8mb4_0900_ai_ci", force: :cascade do |t|
+     t.uuid "account_id", null: false
+     t.uuid "card_id", null: false
+diff --git a/db/schema_sqlite.rb b/db/schema_sqlite.rb
+index 1c89abe..6a470c2 100644
+--- a/db/schema_sqlite.rb
++++ b/db/schema_sqlite.rb
+@@ -10,7 +10,7 @@
+ #
+ # It's strongly recommended that you check this file into your version control system.
+ 
+-ActiveRecord::Schema[8.2].define(version: 2026_07_09_120000) do
++ActiveRecord::Schema[8.2].define(version: 2026_12_22_153000) do
+   create_table "accesses", id: :uuid, force: :cascade do |t|
+     t.datetime "accessed_at"
+     t.uuid "account_id", null: false
+@@ -504,6 +504,29 @@ ActiveRecord::Schema[8.2].define(version: 2026_07_09_120000) do
+     t.index ["card_id"], name: "index_steps_on_card_id"
+   end
+ 
++  create_table "storage_entries", id: :uuid, force: :cascade do |t|
++    t.uuid "account_id", null: false
++    t.uuid "board_id"
++    t.uuid "card_id"
++    t.bigint "delta", null: false
++    t.datetime "created_at", null: false
++    t.index ["account_id", "id"], name: "index_storage_entries_on_account_id_and_id"
++  end
++
++  create_table "storage_totals", id: :uuid, force: :cascade do |t|
++    t.uuid "account_id", null: false
++    t.string "owner_type", limit: 255, null: false
++    t.uuid "owner_id", null: false
++    t.uuid "board_id"
++    t.bigint "own_bytes", default: 0, null: false
++    t.bigint "bytes_used", default: 0, null: false
++    t.datetime "created_at", null: false
++    t.datetime "updated_at", null: false
++    t.index ["account_id"], name: "index_storage_totals_on_account_id"
++    t.index ["board_id"], name: "index_storage_totals_on_board_id"
++    t.index ["owner_type", "owner_id"], name: "index_storage_totals_on_owner_type_and_owner_id", unique: true
++  end
++
+   create_table "taggings", id: :uuid, force: :cascade do |t|
+     t.uuid "account_id", null: false
+     t.uuid "card_id", null: false
+diff --git a/test/integration/storage_usage_test.rb b/test/integration/storage_usage_test.rb
+new file mode 100644
+index 0000000..b7e4300
+--- /dev/null
++++ b/test/integration/storage_usage_test.rb
+@@ -0,0 +1,103 @@
++require "test_helper"
++
++class StorageUsageTest < ActionDispatch::IntegrationTest
++  setup do
++    sign_in_as :david
++    enqueued_jobs.clear
++    @account = accounts("37s")
++    @board = boards(:writebook)
++    @other_board = boards(:private)
++    @card = cards(:logo)
++  end
++
++  test "tracks storage usage end-to-end across HTTP endpoints" do
++    board_blob = upload_blob("board manual", filename: "manual.txt")
++    card_embed_blob = upload_blob("card spec document", filename: "spec.txt")
++    comment_blob = upload_blob("comment attachment file", filename: "log.txt")
++    moon_size = file_fixture("moon.jpg").size
++
++    patch board_path(@board), params: {
++      board: {
++        name: @board.name,
++        public_description: "<p>Board doc #{embed_html(board_blob)}</p>"
++      }
++    }, as: :json
++    assert_response :success
++
++    patch card_path(@card), as: :turbo_stream, params: {
++      card: {
++        description: "<p>Card doc #{embed_html(card_embed_blob)}</p>",
++        image: fixture_file_upload("moon.jpg", "image/jpeg")
++      }
++    }
++    assert_response :success
++
++    post card_comments_path(@card), params: {
++      comment: {
++        body: "<p>Comment doc #{embed_html(comment_blob)}</p>"
++      }
++    }, as: :json
++    assert_response :created
++    comment_id = response.parsed_body["id"]
++
++    perform_enqueued_jobs
++
++    expected_card_total = card_embed_blob.byte_size + moon_size + comment_blob.byte_size
++    expected_board_total = board_blob.byte_size + expected_card_total
++
++    assert_equal expected_board_total, @board.bytes_used
++    assert_equal 0, @other_board.bytes_used
++    assert_equal expected_board_total, @account.bytes_used
++
++    # Delete card image via controller (uses purge_later)
++    delete card_image_path(@card), as: :json
++    assert_response :no_content
++    perform_enqueued_jobs
++
++    expected_card_total -= moon_size
++    expected_board_total -= moon_size
++    assert_equal expected_board_total, @board.bytes_used
++    assert_equal expected_board_total, @account.bytes_used
++
++    # Move card to other board via controller (grant david access to private board first)
++    @other_board.accesses.grant_to(users(:david))
++    put card_board_path(@card), params: { board_id: @other_board.id }, as: :json
++    assert_response :success
++    perform_enqueued_jobs
++
++    assert_equal board_blob.byte_size, @board.bytes_used
++    assert_equal expected_card_total, @other_board.bytes_used
++    assert_equal board_blob.byte_size + expected_card_total, @account.bytes_used
++
++    # Delete comment via controller
++    delete card_comment_path(@card, comment_id), as: :json
++    assert_response :no_content
++    perform_enqueued_jobs
++
++    expected_card_total -= comment_blob.byte_size
++    assert_equal expected_card_total, @other_board.bytes_used
++    assert_equal board_blob.byte_size + expected_card_total, @account.bytes_used
++
++    # Delete card via controller
++    delete card_path(@card), as: :json
++    assert_response :no_content
++    perform_enqueued_jobs
++
++    assert_equal 0, @other_board.bytes_used
++    assert_equal board_blob.byte_size, @board.bytes_used
++    assert_equal board_blob.byte_size, @account.bytes_used
++  end
++
++  private
++    def upload_blob(content, filename:, content_type: "text/plain")
++      ActiveStorage::Blob.create_and_upload!(
++        io: StringIO.new(content),
++        filename: filename,
++        content_type: content_type
++      )
++    end
++
++    def embed_html(blob)
++      ActionText::Attachment.from_attachable(blob).to_html
++    end
++end
+diff --git a/test/jobs/storage/materialize_job_test.rb b/test/jobs/storage/materialize_job_test.rb
+new file mode 100644
+index 0000000..fb55bbc
+--- /dev/null
++++ b/test/jobs/storage/materialize_job_test.rb
+@@ -0,0 +1,27 @@
++require "test_helper"
++
++class Storage::MaterializeJobTest < ActiveSupport::TestCase
++  test "idempotently handles duplicate job executions" do
++    account = accounts("37s")
++    board = boards(:writebook)
++    card = cards(:logo)
++
++    card.image.attach(io: StringIO.new("1234567890"), filename: "test.png", content_type: "image/png")
++
++    3.times { Storage::MaterializeJob.perform_now(account) }
++
++    assert_equal 10, board.bytes_used
++    assert_equal 10, account.bytes_used
++  end
++
++  test "discards job if account was destroyed before execution" do
++    account = Account.create_with_owner(account: { name: "Temporary" }, owner: { name: "Temp Owner" })
++    Storage::MaterializeJob.perform_later(account)
++    Storage::ReconcileJob.perform_later(account)
++    account.destroy!
++
++    assert_nothing_raised do
++      perform_enqueued_jobs
++    end
++  end
++end
+diff --git a/test/models/account/import_test.rb b/test/models/account/import_test.rb
+index c1e9c2f..41ff38a 100644
+--- a/test/models/account/import_test.rb
++++ b/test/models/account/import_test.rb
+@@ -220,6 +220,50 @@ class Account::ImportTest < ActiveSupport::TestCase
+     export_tempfile&.unlink
+   end
+ 
++  test "import reconciles storage usage in the background" do
++    source_account = accounts("37s")
++    exporter = users(:david)
++    identity = exporter.identity
++    board = boards(:writebook)
++    card = cards(:logo)
++
++    card.image.attach(
++      io: StringIO.new("imported card image bytes"),
++      filename: "card.png",
++      content_type: "image/png"
++    )
++    perform_enqueued_jobs
++
++    expected_bytes = board.bytes_used
++    assert_operator expected_bytes, :>, 0
++
++    export = Account::Export.create!(account: source_account, user: exporter)
++    export.build
++
++    export_tempfile = Tempfile.new([ "export", ".zip" ])
++    export.file.open { |f| FileUtils.cp(f.path, export_tempfile.path) }
++
++    ActiveStorage::Blob.where(account: source_account).delete_all
++    source_account.destroy!
++
++    target_account = Account.create_with_owner(account: { name: "Import Test" }, owner: { identity: identity, name: exporter.name })
++    import = Account::Import.create!(identity: identity, account: target_account)
++    Current.set(account: target_account) do
++      import.file.attach(io: File.open(export_tempfile.path), filename: "export.zip", content_type: "application/zip")
++    end
++
++    import.check
++    import.process
++    perform_enqueued_jobs only: Storage::ReconcileJob
++
++    imported_board = target_account.boards.find(board.id)
++    assert_equal expected_bytes, imported_board.bytes_used
++    assert_equal expected_bytes, target_account.bytes_used
++  ensure
++    export_tempfile&.close
++    export_tempfile&.unlink
++  end
++
+   private
+     def account_digest(account)
+       {
+diff --git a/test/models/account/incineratable_test.rb b/test/models/account/incineratable_test.rb
+index 8bfb10c..a4e5c03 100644
+--- a/test/models/account/incineratable_test.rb
++++ b/test/models/account/incineratable_test.rb
+@@ -110,10 +110,13 @@ class Account::IncineratableTest < ActiveSupport::TestCase
+     assert ActiveStorage::Attachment.where(account_id: account_id).exists?
+     assert ActiveStorage::Blob.where(account_id: account_id).exists?
+     assert ActionText::RichText.where(account_id: account_id).exists?
++    assert Storage::Entry.where(account_id: account_id).exists?
+ 
+     # Flush jobs enqueued during setup (Turbo broadcasts, etc.) while records still exist
+     perform_enqueued_jobs
+ 
++    assert Storage::Total.where(account_id: account_id).exists?
++
+     account.incinerate
+     perform_enqueued_jobs
+ 
+@@ -162,10 +165,12 @@ class Account::IncineratableTest < ActiveSupport::TestCase
+     assert_empty Filter.where(account_id: account_id)
+     assert_empty User::Settings.where(user_id: user_ids)
+ 
+-    # ActiveStorage / ActionText
++    # ActiveStorage / ActionText / Storage
+     assert_empty ActiveStorage::Attachment.where(account_id: account_id)
+     assert_empty ActiveStorage::Blob.where(account_id: account_id)
+     assert_empty ActionText::RichText.where(account_id: account_id)
++    assert_empty Storage::Entry.where(account_id: account_id)
++    assert_empty Storage::Total.where(account_id: account_id)
+ 
+     # Search records (sharded)
+     assert_empty Search::Record.for(account_id).where(account_id: account_id)
+diff --git a/test/models/account/storable_test.rb b/test/models/account/storable_test.rb
+new file mode 100644
+index 0000000..894c365
+--- /dev/null
++++ b/test/models/account/storable_test.rb
+@@ -0,0 +1,201 @@
++require "test_helper"
++
++class Account::StorableTest < ActiveSupport::TestCase
++  setup do
++    Current.session = sessions(:david)
++    @account = accounts("37s")
++    @board_1 = boards(:writebook)
++    @board_2 = boards(:private)
++  end
++
++  test "bytes_used defaults to zero" do
++    assert_equal 0, @account.bytes_used
++  end
++
++  test "aggregates usage across all boards in the account and isolates other accounts" do
++    other_account = accounts(:initech)
++    other_board = boards(:miltons_wish_list)
++    other_card = cards(:radio)
++
++    blob_1 = create_blob("1" * 200, filename: "b1.txt")
++    blob_2 = create_blob("2" * 350, filename: "b2.png", content_type: "image/png")
++
++    @board_1.update!(public_description: "<p>#{embed_html_for(blob_1)}</p>")
++    card_2 = @board_2.cards.create!(title: "Private card", status: "published")
++    card_2.image.attach(blob_2)
++
++    Current.with_account(other_account) do
++      other_blob = ActiveStorage::Blob.create_and_upload!(
++        io: StringIO.new("x" * 999),
++        filename: "other.png",
++        content_type: "image/png"
++      )
++      other_card.image.attach(other_blob)
++    end
++
++    perform_enqueued_jobs
++
++    assert_equal 200, @board_1.bytes_used
++    assert_equal 350, @board_2.bytes_used
++    assert_equal 550, @account.bytes_used
++
++    assert_equal 999, other_board.bytes_used
++    assert_equal 999, other_account.bytes_used
++  end
++
++  test "excludes user avatars, exports, imports, and unattached blobs" do
++    create_blob("unattached" * 50, filename: "unattached.bin")
++
++    users(:david).avatar.attach(
++      io: file_fixture("moon.jpg").open,
++      filename: "moon.jpg",
++      content_type: "image/jpeg"
++    )
++
++    export = Account::Export.create!(account: @account, user: users(:david))
++    export.file.attach(io: StringIO.new("zip data"), filename: "export.zip", content_type: "application/zip")
++
++    user_export = User::DataExport.create!(account: @account, user: users(:david))
++    user_export.file.attach(io: StringIO.new("user zip"), filename: "user.zip", content_type: "application/zip")
++
++    import = Account::Import.create!(account: @account, identity: identities(:david))
++    import.file.attach(io: StringIO.new("import zip"), filename: "import.zip", content_type: "application/zip")
++
++    perform_enqueued_jobs
++
++    assert_equal 0, @account.bytes_used
++    assert_equal 0, @board_1.bytes_used
++    assert_equal 0, @board_2.bytes_used
++  end
++
++  test "subtracts all board and card usage from account when a board is destroyed" do
++    b1_desc = create_blob("a" * 150, filename: "b1_desc.txt")
++    b1_card_img = create_blob("b" * 300, filename: "b1_card.png", content_type: "image/png")
++    b1_comment = create_blob("c" * 250, filename: "b1_comment.txt")
++    b2_card_img = create_blob("d" * 400, filename: "b2_card.png", content_type: "image/png")
++
++    perform_enqueued_jobs do
++      @board_1.update!(public_description: "<p>#{embed_html_for(b1_desc)}</p>")
++      cards(:logo).image.attach(b1_card_img)
++      cards(:logo).comments.create!(body: "<p>#{embed_html_for(b1_comment)}</p>")
++
++      card_2 = @board_2.cards.create!(title: "Keep me", status: "published")
++      card_2.image.attach(b2_card_img)
++    end
++
++    assert_equal 700, @board_1.bytes_used
++    assert_equal 400, @board_2.bytes_used
++    assert_equal 1100, @account.bytes_used
++
++    perform_enqueued_jobs do
++      @board_1.destroy!
++    end
++
++    assert_equal 400, @board_2.bytes_used
++    assert_equal 400, @account.bytes_used
++    assert_not Storage::Total.exists?(owner_type: "Board", owner_id: @board_1.id)
++    assert_empty Storage::Total.where(owner_type: "Card", board_id: @board_1.id)
++  end
++
++  test "coalesces multiple attachment changes in one transaction into a single job" do
++    blob_1 = create_blob("1" * 100, filename: "1.txt")
++    blob_2 = create_blob("2" * 200, filename: "2.txt")
++    blob_3 = create_blob("3" * 300, filename: "3.png", content_type: "image/png")
++
++    assert_enqueued_jobs 1, only: Storage::MaterializeJob do
++      Account.transaction do
++        cards(:logo).update!(description: "<p>#{embed_html_for(blob_1)} #{embed_html_for(blob_2)}</p>")
++        cards(:layout).image.attach(blob_3)
++      end
++    end
++
++    perform_enqueued_jobs
++
++    assert_equal 600, @board_1.bytes_used
++    assert_equal 600, @account.bytes_used
++  end
++
++  test "rolled back transaction does not record storage usage" do
++    blob = create_blob("r" * 500, filename: "rollback.png", content_type: "image/png")
++
++    Account.transaction do
++      cards(:logo).image.attach(blob)
++      raise ActiveRecord::Rollback
++    end
++
++    perform_enqueued_jobs
++
++    assert_equal 0, @board_1.bytes_used
++    assert_equal 0, @account.bytes_used
++    assert_empty @account.storage_entries
++  end
++
++  test "processes entries accurately across multiple batches including board destruction" do
++    original_batch_size = Account::Storable::MATERIALIZE_BATCH_SIZE
++    Account::Storable.send(:remove_const, :MATERIALIZE_BATCH_SIZE)
++    Account::Storable.const_set(:MATERIALIZE_BATCH_SIZE, 2)
++
++    blobs = 5.times.map { |i| create_blob("x" * ((i + 1) * 100), filename: "f#{i}.png", content_type: "image/png") }
++    created_cards = blobs.map do |blob|
++      card = @board_1.cards.create!(title: "Batch card", status: "published")
++      card.image.attach(blob)
++      card
++    end
++
++    keep_blob = create_blob("k" * 250, filename: "keep.png", content_type: "image/png")
++    keep_card = @board_2.cards.create!(title: "Keep card", status: "published")
++    keep_card.image.attach(keep_blob)
++
++    perform_enqueued_jobs
++
++    assert_equal 1500, @board_1.bytes_used
++    assert_equal 250, @board_2.bytes_used
++    assert_equal 1750, @account.bytes_used
++
++    created_cards.first.move_to(@board_2)
++    @board_1.destroy!
++
++    perform_enqueued_jobs
++
++    assert_equal 350, @board_2.bytes_used
++    assert_equal 350, @account.bytes_used
++    assert_empty @account.storage_entries
++  ensure
++    Account::Storable.send(:remove_const, :MATERIALIZE_BATCH_SIZE)
++    Account::Storable.const_set(:MATERIALIZE_BATCH_SIZE, original_batch_size)
++  end
++
++  test "reconcile_storage_now rebuilds ground-truth totals from database records" do
++    board_blob = create_blob("b" * 120, filename: "board.txt")
++    card_blob = create_blob("c" * 280, filename: "card.png", content_type: "image/png")
++    comment_blob = create_blob("m" * 350, filename: "comment.txt")
++
++    Storage.suppressing_tracking do
++      @board_1.update!(public_description: "<p>#{embed_html_for(board_blob)}</p>")
++      cards(:logo).image.attach(card_blob)
++      cards(:logo).comments.create!(body: "<p>#{embed_html_for(comment_blob)}</p>")
++    end
++
++    assert_equal 0, @board_1.bytes_used
++    assert_equal 0, @account.bytes_used
++
++    @account.reconcile_storage_now
++
++    assert_equal 750, @board_1.bytes_used
++    assert_equal 0, @board_2.bytes_used
++    assert_equal 750, @account.bytes_used
++  end
++
++  private
++    def create_blob(content, filename:, content_type: "text/plain")
++      ActiveStorage::Blob.create_and_upload!(
++        io: StringIO.new(content),
++        filename: filename,
++        content_type: content_type
++      )
++    end
++
++    def embed_html_for(blob)
++      ActionText::Attachment.from_attachable(blob).to_html
++    end
++end
+diff --git a/test/models/board/storable_test.rb b/test/models/board/storable_test.rb
+new file mode 100644
+index 0000000..ce96229
+--- /dev/null
++++ b/test/models/board/storable_test.rb
+@@ -0,0 +1,271 @@
++require "test_helper"
++
++class Board::StorableTest < ActiveSupport::TestCase
++  setup do
++    Current.session = sessions(:david)
++    @account = accounts("37s")
++    @board = boards(:writebook)
++    @other_board = boards(:private)
++    @card = cards(:logo)
++  end
++
++  test "bytes_used defaults to zero" do
++    assert_equal 0, @board.bytes_used
++  end
++
++  test "tracks card image attachment and calculates in background" do
++    blob = create_blob("card image content", filename: "hero.png", content_type: "image/png")
++
++    assert_enqueued_with(job: Storage::MaterializeJob, args: [ @account ]) do
++      @card.image.attach(blob)
++    end
++
++    assert_equal 0, @board.bytes_used
++
++    perform_enqueued_jobs
++
++    assert_equal blob.byte_size, @board.bytes_used
++    assert_equal 0, @other_board.bytes_used
++  end
++
++  test "tracks draft card attachments" do
++    blob = create_blob("draft image bytes", filename: "draft.png", content_type: "image/png")
++
++    perform_enqueued_jobs do
++      draft_card = @board.cards.create!(title: "Draft", status: "drafted")
++      draft_card.image.attach(blob)
++    end
++
++    assert_equal blob.byte_size, @board.bytes_used
++  end
++
++  test "tracks files embedded in board public_description" do
++    blob = create_blob("board guide pdf bytes", filename: "guide.pdf", content_type: "application/pdf")
++
++    perform_enqueued_jobs do
++      @board.update!(public_description: "<p>Guide: #{embed_html_for(blob)}</p>")
++    end
++
++    assert_equal blob.byte_size, @board.bytes_used
++  end
++
++  test "tracks files embedded in card description and ignores generated variants" do
++    image_blob = ActiveStorage::Blob.create_and_upload!(
++      io: file_fixture("moon.jpg").open,
++      filename: "moon.jpg",
++      content_type: "image/jpeg"
++    )
++
++    @card.update!(description: "<p>Screenshot: #{embed_html_for(image_blob)}</p>")
++    perform_enqueued_jobs
++
++    assert @card.description.embeds.sole.variant(:small).processed?
++    assert_equal image_blob.byte_size, @board.bytes_used
++  end
++
++  test "tracks files embedded in comments" do
++    blob = create_blob("comment attachment data", filename: "notes.txt", content_type: "text/plain")
++
++    perform_enqueued_jobs do
++      @card.comments.create!(body: "<p>See attached #{embed_html_for(blob)}</p>")
++    end
++
++    assert_equal blob.byte_size, @board.bytes_used
++  end
++
++  test "combines board description, card images, card descriptions, and comments on the board" do
++    board_blob = create_blob("1" * 100, filename: "board.txt")
++    image_blob = create_blob("2" * 250, filename: "card.png", content_type: "image/png")
++    card_desc_blob = create_blob("3" * 400, filename: "spec.txt")
++    comment_blob = create_blob("4" * 600, filename: "reply.txt")
++
++    perform_enqueued_jobs do
++      @board.update!(public_description: "<p>#{embed_html_for(board_blob)}</p>")
++      @card.image.attach(image_blob)
++      @card.update!(description: "<p>#{embed_html_for(card_desc_blob)}</p>")
++      @card.comments.create!(body: "<p>#{embed_html_for(comment_blob)}</p>")
++    end
++
++    assert_equal 100 + 250 + 400 + 600, @board.bytes_used
++  end
++
++  test "ignores remote attachments and user mentions in rich text" do
++    mention_html = ActionText::Attachment.from_attachable(users(:kevin)).to_html
++    remote_html = '<action-text-attachment url="https://example.com/video.mp4" content-type="video/mp4" filename="video.mp4"></action-text-attachment>'
++
++    assert_no_enqueued_jobs only: Storage::MaterializeJob do
++      @card.update!(description: "<p>Hi #{mention_html} #{remote_html}</p>")
++      @card.comments.create!(body: "<p>Plain comment with #{mention_html}</p>")
++    end
++
++    assert_equal 0, @board.bytes_used
++  end
++
++  test "updates usage when card image is replaced or removed via purge_later, purge, detach, or nil" do
++    first_blob = create_blob("a" * 300, filename: "first.png", content_type: "image/png")
++    second_blob = create_blob("b" * 750, filename: "second.png", content_type: "image/png")
++
++    perform_enqueued_jobs { @card.image.attach(first_blob) }
++    assert_equal 300, @board.bytes_used
++
++    perform_enqueued_jobs { @card.image.attach(second_blob) }
++    assert_equal 750, @board.bytes_used
++
++    perform_enqueued_jobs { @card.image.purge_later }
++    assert_equal 0, @board.bytes_used
++
++    third_blob = create_blob("c" * 500, filename: "third.png", content_type: "image/png")
++    perform_enqueued_jobs { @card.image.attach(third_blob) }
++    assert_equal 500, @board.bytes_used
++
++    perform_enqueued_jobs { @card.image.detach }
++    assert_equal 0, @board.bytes_used
++
++    fourth_blob = create_blob("d" * 200, filename: "fourth.png", content_type: "image/png")
++    perform_enqueued_jobs { @card.image.attach(fourth_blob) }
++    assert_equal 200, @board.bytes_used
++
++    perform_enqueued_jobs { @card.update!(image: nil) }
++    assert_equal 0, @board.bytes_used
++  end
++
++  test "does not double-subtract when two stale attachment references delete the same attachment" do
++    blob = create_blob("a" * 400, filename: "race.png", content_type: "image/png")
++    perform_enqueued_jobs { @card.image.attach(blob) }
++    assert_equal 400, @board.bytes_used
++
++    other_attachment = create_blob("b" * 150, filename: "keep.txt")
++    perform_enqueued_jobs { @card.update!(description: "<p>#{embed_html_for(other_attachment)}</p>") }
++    assert_equal 550, @board.bytes_used
++
++    att_ref_1 = ActiveStorage::Attachment.find(@card.image_attachment.id)
++    att_ref_2 = ActiveStorage::Attachment.find(@card.image_attachment.id)
++
++    perform_enqueued_jobs do
++      att_ref_1.purge_later
++      att_ref_2.purge_later
++    end
++
++    assert_equal 150, @board.bytes_used
++  end
++
++  test "updates usage when rich text embeds are removed, replaced, detached, or cleared to empty string" do
++    blob_1 = create_blob("1" * 200, filename: "one.txt")
++    blob_2 = create_blob("2" * 350, filename: "two.txt")
++
++    perform_enqueued_jobs do
++      @card.update!(description: "<p>#{embed_html_for(blob_1)} #{embed_html_for(blob_2)}</p>")
++    end
++    assert_equal 550, @board.bytes_used
++
++    perform_enqueued_jobs do
++      @card.update!(description: "<p>Only second: #{embed_html_for(blob_2)}</p>")
++    end
++    assert_equal 350, @board.bytes_used
++
++    perform_enqueued_jobs do
++      @card.update!(description: "")
++    end
++    assert_equal 0, @board.bytes_used
++
++    blob_3 = create_blob("3" * 420, filename: "three.txt")
++    perform_enqueued_jobs do
++      @board.update!(public_description: "<p>#{embed_html_for(blob_3)}</p>")
++    end
++    assert_equal 420, @board.bytes_used
++
++    perform_enqueued_jobs do
++      @board.public_description.embeds.detach
++    end
++    assert_equal 0, @board.bytes_used
++  end
++
++  test "transfers card and comment usage between boards when card moves" do
++    board_blob = create_blob("b" * 100, filename: "board.txt")
++    card_image = create_blob("i" * 300, filename: "image.png", content_type: "image/png")
++    card_embed = create_blob("d" * 200, filename: "desc.txt")
++    comment_embed = create_blob("c" * 400, filename: "comment.txt")
++
++    perform_enqueued_jobs do
++      @board.update!(public_description: "<p>#{embed_html_for(board_blob)}</p>")
++      @card.image.attach(card_image)
++      @card.update!(description: "<p>#{embed_html_for(card_embed)}</p>")
++      @card.comments.create!(body: "<p>#{embed_html_for(comment_embed)}</p>")
++    end
++
++    assert_equal 1000, @board.bytes_used
++    assert_equal 0, @other_board.bytes_used
++    assert_equal 1000, @account.bytes_used
++
++    perform_enqueued_jobs do
++      @card.move_to(@other_board)
++    end
++
++    assert_equal 100, @board.bytes_used
++    assert_equal 900, @other_board.bytes_used
++    assert_equal 1000, @account.bytes_used
++  end
++
++  test "handles card move combined with attachment additions before background job runs" do
++    initial_blob = create_blob("i" * 300, filename: "initial.png", content_type: "image/png")
++    added_blob = create_blob("a" * 250, filename: "added.txt")
++
++    perform_enqueued_jobs { @card.image.attach(initial_blob) }
++    assert_equal 300, @board.bytes_used
++
++    @card.comments.create!(body: "<p>#{embed_html_for(added_blob)}</p>")
++    @card.move_to(@other_board)
++
++    perform_enqueued_jobs
++
++    assert_equal 0, @board.bytes_used
++    assert_equal 550, @other_board.bytes_used
++    assert_equal 550, @account.bytes_used
++  end
++
++  test "subtracts usage when comment or card is destroyed" do
++    image_blob = create_blob("i" * 300, filename: "image.png", content_type: "image/png")
++    comment_blob = create_blob("c" * 450, filename: "comment.txt")
++    comment = nil
++
++    perform_enqueued_jobs do
++      @card.image.attach(image_blob)
++      comment = @card.comments.create!(body: "<p>#{embed_html_for(comment_blob)}</p>")
++    end
++    assert_equal 750, @board.bytes_used
++
++    perform_enqueued_jobs { comment.destroy }
++    assert_equal 300, @board.bytes_used
++
++    perform_enqueued_jobs { @card.destroy }
++    assert_equal 0, @board.bytes_used
++    assert_not Storage::Total.exists?(owner: @card)
++    assert_not Storage::Total.exists?(owner: @board)
++  end
++
++  test "card created and destroyed before background job runs leaves zero usage" do
++    blob = create_blob("temp" * 100, filename: "temp.png", content_type: "image/png")
++
++    card = @board.cards.create!(title: "Ephemeral", status: "published")
++    card.image.attach(blob)
++    card.destroy!
++
++    perform_enqueued_jobs
++
++    assert_equal 0, @board.bytes_used
++    assert_equal 0, @account.bytes_used
++  end
++
++  private
++    def create_blob(content, filename:, content_type: "text/plain")
++      ActiveStorage::Blob.create_and_upload!(
++        io: StringIO.new(content),
++        filename: filename,
++        content_type: content_type
++      )
++    end
++
++    def embed_html_for(blob)
++      ActionText::Attachment.from_attachable(blob).to_html
++    end
++end

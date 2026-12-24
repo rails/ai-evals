@@ -1,0 +1,1161 @@
+diff --git a/app/controllers/bots_controller.rb b/app/controllers/bots_controller.rb
+index 5ef1479..e065c8a 100644
+--- a/app/controllers/bots_controller.rb
++++ b/app/controllers/bots_controller.rb
+@@ -51,6 +51,6 @@ class BotsController < ApplicationController
+     end
+ 
+     def bot_params
+-      params.require(:bot).permit(:name, :avatar, :webhook_url)
++      params.require(:bot).permit(:name, :avatar, :webhook_url, :add_to_all_open_rooms)
+     end
+ end
+diff --git a/app/controllers/rooms/opens_controller.rb b/app/controllers/rooms/opens_controller.rb
+index 2605d22..3db19af 100644
+--- a/app/controllers/rooms/opens_controller.rb
++++ b/app/controllers/rooms/opens_controller.rb
+@@ -14,21 +14,31 @@ class Rooms::OpensController < RoomsController
+   def new
+     @room = Rooms::Open.new(name: DEFAULT_ROOM_NAME)
+     @users = User.active.ordered
++    @selected_user_ids = Set.new
+   end
+ 
+   def create
+-    room = Rooms::Open.create_for(room_params, users: Current.user)
++    room = Rooms::Open.create_for(room_params, users: [ Current.user, *selected_opt_in_bots ])
+ 
+     broadcast_create_room(room)
+     redirect_to room_url(room)
+   end
+ 
+   def edit
+-    @users = User.active.ordered
++    if Current.user.can_administer?(@room)
++      @users = User.active.ordered
++      @selected_user_ids = @room.user_ids.to_set
++    else
++      @users = @room.users.active.ordered
++      @selected_user_ids = Set.new
++    end
+   end
+ 
+   def update
+-    @room.update! room_params
++    @room.transaction do
++      @room.update! room_params
++      revise_bot_memberships(@room) if params.key?(:user_ids)
++    end
+ 
+     broadcast_update_room
+     redirect_to room_url(@room)
+@@ -46,6 +56,20 @@ class Rooms::OpensController < RoomsController
+       Current.user.rooms.without_directs
+     end
+ 
++    def selected_opt_in_bots
++      User.active_bots.where(add_to_all_open_rooms: false, id: bot_ids)
++    end
++
++    def revise_bot_memberships(room)
++      granted = User.active_bots.where(add_to_all_open_rooms: false, id: bot_ids)
++      revoked = room.users.active_bots.where(add_to_all_open_rooms: false).where.not(id: bot_ids)
++      room.memberships.revise(granted: granted, revoked: revoked)
++    end
++
++    def bot_ids
++      Array(params[:user_ids]).compact_blank
++    end
++
+     def broadcast_create_room(room)
+       broadcast_prepend_to :rooms, target: :shared_rooms, partial: "users/sidebars/rooms/shared", locals: { room: room }
+     end
+diff --git a/app/jobs/webhook/deliver_job.rb b/app/jobs/webhook/deliver_job.rb
+index ebfbafe..f84459b 100644
+--- a/app/jobs/webhook/deliver_job.rb
++++ b/app/jobs/webhook/deliver_job.rb
+@@ -1,7 +1,12 @@
+ class Webhook::DeliverJob < ApplicationJob
+   discard_on ActiveJob::DeserializationError
+ 
+-  def perform(bot, message)
+-    bot.webhook&.deliver(message)
++  def perform(bot, subject)
++    case subject
++    when Room
++      bot.webhook&.deliver_joined(subject)
++    else
++      bot.webhook&.deliver(subject)
++    end
+   end
+ end
+diff --git a/app/models/membership.rb b/app/models/membership.rb
+index 74c225b..d423470 100644
+--- a/app/models/membership.rb
++++ b/app/models/membership.rb
+@@ -4,6 +4,7 @@ class Membership < ApplicationRecord
+   belongs_to :room
+   belongs_to :user
+ 
++  after_create_commit :deliver_joined_webhook_later, if: -> { user.active? && user.bot? && !room.direct? }
+   after_destroy_commit { user.reset_remote_connections }
+ 
+   enum :involvement, %w[ invisible nothing mentions everything ].index_by(&:itself), prefix: :involved_in
+@@ -21,4 +22,9 @@ class Membership < ApplicationRecord
+   def unread?
+     unread_at.present?
+   end
++
++  private
++    def deliver_joined_webhook_later
++      room.deliver_joined_webhooks_later([ user_id ])
++    end
+ end
+diff --git a/app/models/room.rb b/app/models/room.rb
+index f3d04ad..b718d2b 100644
+--- a/app/models/room.rb
++++ b/app/models/room.rb
+@@ -2,7 +2,11 @@ class Room < ApplicationRecord
+   has_many :memberships, dependent: :delete_all do
+     def grant_to(users)
+       room = proxy_association.owner
+-      Membership.insert_all(Array(users).collect { |user| { room_id: room.id, user_id: user.id, involvement: room.default_involvement } })
++      rows = Array(users).collect { |user| { room_id: room.id, user_id: user.id, involvement: room.default_involvement } }
++      return if rows.empty?
++
++      inserted_user_ids = Membership.insert_all(rows, returning: %i[ user_id ]).rows.flatten.uniq
++      room.deliver_joined_webhooks_later(inserted_user_ids)
+     end
+ 
+     def revoke_from(users)
+@@ -67,6 +71,16 @@ class Room < ApplicationRecord
+     "mentions"
+   end
+ 
++  def deliver_joined_webhooks_later(user_ids)
++    return if direct? || user_ids.blank?
++
++    ActiveRecord.after_all_transactions_commit do
++      User.active_bots.where(id: user_ids).joins(:webhook, :memberships).where(memberships: { room_id: id }).distinct.find_each do |bot|
++        Webhook::DeliverJob.perform_later(bot, self)
++      end
++    end
++  end
++
+   private
+     # Open and closed rooms convert into each other freely. A direct room can't become
+     # either: its participants agreed to a private conversation, not to one whose
+diff --git a/app/models/rooms/open.rb b/app/models/rooms/open.rb
+index 813aaec..4e7434d 100644
+--- a/app/models/rooms/open.rb
++++ b/app/models/rooms/open.rb
+@@ -1,9 +1,10 @@
+-# Rooms open to all users on the account. When a new user is added to the account, they're automatically granted membership.
++# Rooms open to all users on the account. When a new person (or a bot with
++# add_to_all_open_rooms enabled) is added to the account, they're automatically granted membership.
+ class Rooms::Open < Room
+   after_save_commit :grant_access_to_all_users
+ 
+   private
+     def grant_access_to_all_users
+-      memberships.grant_to(User.active) if type_previously_changed?(to: "Rooms::Open")
++      memberships.grant_to(User.joining_open_rooms) if type_previously_changed?(to: "Rooms::Open")
+     end
+ end
+diff --git a/app/models/user.rb b/app/models/user.rb
+index a26278f..7342e30 100644
+--- a/app/models/user.rb
++++ b/app/models/user.rb
+@@ -19,10 +19,11 @@ class User < ApplicationRecord
+ 
+   has_secure_password validations: false
+ 
+-  after_create_commit :grant_membership_to_open_rooms
++  after_save_commit :grant_membership_to_open_rooms, if: :should_grant_membership_to_open_rooms?
+ 
+   scope :ordered, -> { order("LOWER(name)") }
+   scope :filtered_by, ->(query) { where("name like ?", "%#{query}%") }
++  scope :joining_open_rooms, -> { active.not_bot.or(active.bot.where(add_to_all_open_rooms: true)) }
+ 
+   def initials
+     name.scan(/\b\w/).join
+@@ -46,7 +47,7 @@ class User < ApplicationRecord
+       end
+       remove_instance_variable(:@webhook_url) if defined?(@webhook_url)
+ 
+-      update! status: :deactivated, email_address: deactived_email_address, bot_token: nil
++      update! status: :deactivated, email_address: deactived_email_address, bot_token: nil, add_to_all_open_rooms: false
+     end
+   end
+ 
+@@ -55,8 +56,31 @@ class User < ApplicationRecord
+   end
+ 
+   private
++    def should_grant_membership_to_open_rooms?
++      return false unless active?
++
++      if bot?
++        add_to_all_open_rooms? && (previously_new_record? || saved_change_to_add_to_all_open_rooms?(to: true))
++      else
++        previously_new_record?
++      end
++    end
++
+     def grant_membership_to_open_rooms
+-      Membership.insert_all(Rooms::Open.pluck(:id).collect { |room_id| { room_id: room_id, user_id: id } })
++      open_room_ids = Rooms::Open.pluck(:id)
++      return if open_room_ids.empty?
++
++      rows = open_room_ids.collect { |room_id| { room_id: room_id, user_id: id, involvement: "mentions" } }
++      inserted_room_ids = Membership.insert_all(rows, returning: %i[ room_id ]).rows.flatten
++      deliver_joined_webhooks_later(inserted_room_ids) if bot?
++    end
++
++    def deliver_joined_webhooks_later(room_ids)
++      return if room_ids.blank? || !Webhook.exists?(user_id: id)
++
++      Rooms::Open.where(id: room_ids).find_each do |room|
++        Webhook::DeliverJob.perform_later(self, room)
++      end
+     end
+ 
+     def deactived_email_address
+diff --git a/app/models/webhook.rb b/app/models/webhook.rb
+index 61ac11c..d91c976 100644
+--- a/app/models/webhook.rb
++++ b/app/models/webhook.rb
+@@ -24,6 +24,17 @@ class Webhook < ApplicationRecord
+     nil
+   end
+ 
++  def deliver_joined(room)
++    return unless joined_deliverable_for?(room)
++
++    uri = URI.parse(url)
++    response_result = post_payload(uri, joined_payload_for(room))
++    post_reply(room, response_result) if response_result
++  rescue StandardError => e
++    Rails.logger.warn "Failed to deliver joined webhook for bot #{user.id} room #{room.id}: #{e.class} #{e.message}"
++    nil
++  end
++
+   def payload_for(message)
+     room = message.room
+ 
+@@ -33,11 +44,7 @@ class Webhook < ApplicationRecord
+         id: message.creator.id,
+         name: message.creator.name
+       },
+-      room: {
+-        id: room.id,
+-        name: room_name_for(room),
+-        reply_to: Rails.application.routes.url_helpers.room_bot_messages_path(room, user.bot_code)
+-      },
++      room: room_payload_for(room),
+       message: {
+         id: message.id,
+         body: {
+@@ -49,6 +56,13 @@ class Webhook < ApplicationRecord
+     }
+   end
+ 
++  def joined_payload_for(room)
++    {
++      event: "joined",
++      room: room_payload_for(room)
++    }
++  end
++
+   private
+     def deliverable_for?(message)
+       user.active? &&
+@@ -58,6 +72,22 @@ class Webhook < ApplicationRecord
+         message.room.memberships.exists?(user_id: user.id)
+     end
+ 
++    def joined_deliverable_for?(room)
++      user.active? &&
++        user.bot? &&
++        user.bot_code.present? &&
++        !room.direct? &&
++        room.memberships.exists?(user_id: user.id)
++    end
++
++    def room_payload_for(room)
++      {
++        id: room.id,
++        name: room_name_for(room),
++        reply_to: Rails.application.routes.url_helpers.room_bot_messages_path(room, user.bot_code)
++      }
++    end
++
+     def room_name_for(room)
+       room.name.presence || room.users.without(user).pluck(:name).to_sentence.presence || user.name
+     end
+diff --git a/app/views/bots/_form.html.erb b/app/views/bots/_form.html.erb
+index 20e2898..a155d78 100644
+--- a/app/views/bots/_form.html.erb
++++ b/app/views/bots/_form.html.erb
+@@ -41,6 +41,17 @@
+     </div>
+   </div>
+ 
++  <div class="flex align-center gap">
++    <%= form.hidden_field :add_to_all_open_rooms, value: "0", id: nil %>
++    <label for="bot_add_to_all_open_rooms" class="flex align-center gap flex-item-grow txt-align-start">
++      <span class="flex-item-grow txt-small txt-subtle">Add to all open rooms</span>
++      <span class="switch flex-item-no-shrink">
++        <%= form.check_box :add_to_all_open_rooms, { id: "bot_add_to_all_open_rooms", class: "switch__input", include_hidden: false }, "1", "0" %>
++        <span class="switch__btn round"></span>
++      </span>
++    </label>
++  </div>
++
+   <%= form.button class: "btn btn--reversed center txt-large", type: "submit" do %>
+     <%= image_tag "check.svg", aria: { hidden: "true" }, size: 20 %>
+     <span class="for-screen-reader">Save changes</span>
+diff --git a/app/views/rooms/opens/_form.html.erb b/app/views/rooms/opens/_form.html.erb
+index 4012547..876b814 100644
+--- a/app/views/rooms/opens/_form.html.erb
++++ b/app/views/rooms/opens/_form.html.erb
+@@ -1,4 +1,5 @@
+ <%= render layout: "rooms/layouts/form", locals: { room: room } do %>
++  <%= hidden_field_tag "user_ids[]", "", id: nil if Current.user.can_administer?(room) %>
+   <%= user_filter_menu_tag do %>
+     <li class="flex align-center gap margin-none">
+       <figure class="avatar flex-item-no-shrink" style="--avatar-border-radius: 0; --avatar-size: 4ch;">
+@@ -28,7 +29,7 @@
+     <%= user_filter_search_tag if users.count > 20 %>
+ 
+     <div data-filter-target="list" contents>
+-      <%= render partial: "rooms/opens/user", collection: users, locals: { room: room } %>
++      <%= render partial: "rooms/opens/user", collection: users, locals: { room: room, selected_user_ids: selected_user_ids } %>
+     </div>
+   <% end %>
+ <% end %>
+diff --git a/app/views/rooms/opens/_user.html.erb b/app/views/rooms/opens/_user.html.erb
+index e8688f4..a16e151 100644
+--- a/app/views/rooms/opens/_user.html.erb
++++ b/app/views/rooms/opens/_user.html.erb
+@@ -10,6 +10,14 @@
+   <hr class="separator" aria-hidden="true">
+ 
+   <% if Current.user.can_administer?(room) %>
+-    <%= image_tag "check.svg", size: 20, class: "colorize--black flex-item-no-shrink", aria: { hidden: "true" } %>
++    <% if user.bot? && !user.add_to_all_open_rooms? %>
++      <label class="switch flex-item-no-shrink">
++        <%= check_box_tag "user_ids[]", user.id, selected_user_ids.include?(user.id), class: "switch__input", id: nil %>
++        <span class="switch__btn round"></span>
++        <span class="for-screen-reader">Give <%= user.name %> access to this room</span>
++      </label>
++    <% else %>
++      <%= image_tag "check.svg", size: 20, class: "colorize--black flex-item-no-shrink", aria: { hidden: "true" } %>
++    <% end %>
+   <% end %>
+ </li>
+diff --git a/app/views/rooms/opens/edit.html.erb b/app/views/rooms/opens/edit.html.erb
+index 159e429..ea5631d 100644
+--- a/app/views/rooms/opens/edit.html.erb
++++ b/app/views/rooms/opens/edit.html.erb
+@@ -1,3 +1,3 @@
+ <%= render layout: "rooms/layouts/edit", locals: { room: @room } do %>
+-  <%= render "rooms/opens/form", room: @room, users: @users, type_change_path: edit_rooms_closed_path(@room) %>
++  <%= render "rooms/opens/form", room: @room, users: @users, selected_user_ids: @selected_user_ids, type_change_path: edit_rooms_closed_path(@room) %>
+ <% end %>
+diff --git a/app/views/rooms/opens/new.html.erb b/app/views/rooms/opens/new.html.erb
+index a8e03fa..7d1d0e6 100644
+--- a/app/views/rooms/opens/new.html.erb
++++ b/app/views/rooms/opens/new.html.erb
+@@ -1,3 +1,3 @@
+ <%= render layout: "rooms/layouts/new" do %>
+-  <%= render "rooms/opens/form", room: @room, users: @users, type_change_path: new_rooms_closed_path %>
++  <%= render "rooms/opens/form", room: @room, users: @users, selected_user_ids: @selected_user_ids, type_change_path: new_rooms_closed_path %>
+ <% end %>
+diff --git a/db/migrate/20261221155343_add_add_to_all_open_rooms_to_users.rb b/db/migrate/20261221155343_add_add_to_all_open_rooms_to_users.rb
+new file mode 100644
+index 0000000..9eb42f0
+--- /dev/null
++++ b/db/migrate/20261221155343_add_add_to_all_open_rooms_to_users.rb
+@@ -0,0 +1,5 @@
++class AddAddToAllOpenRoomsToUsers < ActiveRecord::Migration[8.1]
++  def change
++    add_column :users, :add_to_all_open_rooms, :boolean, default: false, null: false
++  end
++end
+diff --git a/db/schema.rb b/db/schema.rb
+index 2647615..e29a16a 100644
+--- a/db/schema.rb
++++ b/db/schema.rb
+@@ -10,7 +10,7 @@
+ #
+ # It's strongly recommended that you check this file into your version control system.
+ 
+-ActiveRecord::Schema[8.1].define(version: 2026_12_21_154621) do
++ActiveRecord::Schema[8.1].define(version: 2026_12_21_155343) do
+   create_table "accounts", force: :cascade do |t|
+     t.datetime "created_at", null: false
+     t.text "custom_styles"
+@@ -145,6 +145,7 @@ ActiveRecord::Schema[8.1].define(version: 2026_12_21_154621) do
+   end
+ 
+   create_table "users", force: :cascade do |t|
++    t.boolean "add_to_all_open_rooms", default: false, null: false
+     t.text "bio"
+     t.string "bot_token"
+     t.datetime "created_at", null: false
+diff --git a/docs/bot-webhooks.md b/docs/bot-webhooks.md
+index 5e02fe5..c212d1e 100644
+--- a/docs/bot-webhooks.md
++++ b/docs/bot-webhooks.md
+@@ -6,7 +6,9 @@ Bots (`User` with `role: :bot`) may have an optional `Webhook` (`has_one :webhoo
+ 
+ - Configured via the optional **Webhook URL** field on `/bots/new` and `/bots/:id/edit`.
+ - Leaving **Webhook URL** blank on submit removes the bot's webhook (omitting the `webhook_url` parameter leaves any existing webhook untouched).
+-- Deactivating a bot removes its webhook alongside clearing `bot_token` and revoking non-direct memberships.
++- Bots no longer join open rooms by default (people still do). The **Add to all open rooms** switch (`users.add_to_all_open_rooms`, default `false`) on `/bots/new` and `/bots/:id/edit` opts a bot into all existing open rooms and any open room created or converted from closed later. Turning it off keeps current memberships.
++- On open room forms (`/rooms/opens/new` and `/rooms/opens/:id/edit`), opt-in bots appear with a toggle switch while people and auto-join bots remain always included.
++- Deactivating a bot removes its webhook alongside clearing `bot_token`, resetting `add_to_all_open_rooms`, and revoking non-direct memberships.
+ - `:webhook_url` is filtered from Rails parameter logs.
+ 
+ ## Triggering & Async Delivery
+@@ -15,11 +17,14 @@ Bots (`User` with `role: :bot`) may have an optional `Webhook` (`has_one :webhoo
+ - On `Message` creation (`after_create_commit`), `Room#receive` calls `deliver_webhooks_later(message)`.
+ - Only messages authored by non-bots trigger bot webhooks (prevents self-loops and bot-to-bot echo loops).
+ - Only active bots that are members of the room and have a webhook receive `Webhook::DeliverJob.perform_later(bot, message)` (deduplicated per message via `message.mentionees`).
+-- Delivery runs in `Webhook::DeliverJob` (`Resque` in production via `Procfile`, `:async` in development), so slow or unreachable webhook endpoints never delay the user posting the message.
++- Whenever a bot gains a new membership in a non-direct room (automatically via `add_to_all_open_rooms`, `Rooms::Open` creation/conversion, or manually via `grant_to`, `revise`, `Membership.create!`, or `room.users << bot`), `Webhook::DeliverJob.perform_later(bot, room)` is enqueued once per newly inserted `(room_id, user_id)` pair after transaction commit. `insert_all(..., returning: ...)` prevents duplicate `joined` events when existing memberships are skipped.
++- Delivery runs in `Webhook::DeliverJob` (`Resque` in production via `Procfile`, `:async` in development), so slow or unreachable webhook endpoints never delay the user posting the message or changing memberships.
+ 
+ ## Payload Contract
+ 
+-`POST` with `Content-Type: application/json`:
++`POST` with `Content-Type: application/json`.
++
++### `mention`
+ 
+ ```json
+ {
+@@ -42,6 +47,18 @@ Bots (`User` with `role: :bot`) may have an optional `Webhook` (`has_one :webhoo
+ - `room.name` uses the room's name, or participant names for direct rooms (where `room.name` is `nil`).
+ - `room.reply_to` and `message.link` are relative paths (`room_bot_messages_path` and `room_at_message_path`).
+ 
++### `joined`
++
++```json
++{
++  "event": "joined",
++  "room": { "id": 5, "name": "Ops", "reply_to": "/rooms/5/42-Xy3abc9defGh/messages" }
++}
++```
++
++- Never sent for direct rooms (`Rooms::Direct`).
++- Uses the same `200` `text/plain` / `text/html` reply handling and error policy as `mention`.
++
+ ## Response Handling
+ 
+ - `204 No Content`: no message is posted.
+diff --git a/test/controllers/autocompletable/users_controller_test.rb b/test/controllers/autocompletable/users_controller_test.rb
+index 879f313..7c7f352 100644
+--- a/test/controllers/autocompletable/users_controller_test.rb
++++ b/test/controllers/autocompletable/users_controller_test.rb
+@@ -43,6 +43,11 @@ class Autocompletable::UsersControllerTest < ActionDispatch::IntegrationTest
+     deactivated_bot = User.create!(name: "Deploy Old", role: :bot, creator: users(:david))
+     deactivated_bot.deactivate
+ 
++    get autocompletable_users_url(room_id: rooms(:hq).id, format: :json), params: { query: "deploy" }
++    assert_response :success
++    assert_equal [], response.parsed_body
++
++    rooms(:hq).memberships.grant_to(open_bot)
+     get autocompletable_users_url(room_id: rooms(:hq).id, format: :json), params: { query: "deploy" }
+     assert_response :success
+     names = response.parsed_body.map { |entry| entry["name"] }
+diff --git a/test/controllers/bots_controller_test.rb b/test/controllers/bots_controller_test.rb
+index f79269b..ab396d1 100644
+--- a/test/controllers/bots_controller_test.rb
++++ b/test/controllers/bots_controller_test.rb
+@@ -58,7 +58,7 @@ class BotsControllerTest < ActionDispatch::IntegrationTest
+     assert_select "menu > li", count: 25
+   end
+ 
+-  test "new renders form with avatar, Name the bot, optional Webhook URL, and Save changes" do
++  test "new renders form with avatar, Name the bot, optional Webhook URL, Add to all open rooms switch, and Save changes" do
+     get new_bot_url
+     assert_response :ok
+     assert_select "form[action='#{bots_path}']" do
+@@ -68,6 +68,9 @@ class BotsControllerTest < ActionDispatch::IntegrationTest
+       assert_select "label[for='bot_webhook_url']", text: "Webhook URL"
+       assert_select "input[type='url'][name='bot[webhook_url]']"
+       assert_select "input[type='url'][name='bot[webhook_url]'][required]", count: 0
++      assert_select "label[for='bot_add_to_all_open_rooms']", text: /Add to all open rooms/
++      assert_select "input[type='checkbox'][name='bot[add_to_all_open_rooms]']", count: 1
++      assert_select "input[type='checkbox'][name='bot[add_to_all_open_rooms]'][checked]", count: 0
+       assert_select "button[type='submit']", text: /Save changes/
+     end
+   end
+@@ -91,11 +94,11 @@ class BotsControllerTest < ActionDispatch::IntegrationTest
+     assert_select "[role='alert']", text: /Webhook URL/
+   end
+ 
+-  test "create creates a bot with optional avatar, joins open rooms, and ignores forged role or creator" do
++  test "create creates a bot with optional avatar, does not join open rooms by default, and ignores forged role or creator" do
+     avatar = fixture_file_upload("earth.png", "image/png")
+ 
+     assert_difference -> { User.active_bots.count }, +1 do
+-      assert_difference -> { Membership.count }, +Rooms::Open.count do
++      assert_no_difference -> { Membership.count } do
+         post bots_url, params: { bot: { name: "Deploy Bot", avatar: avatar, role: "administrator", creator_id: users(:david).id } }
+       end
+     end
+@@ -103,8 +106,22 @@ class BotsControllerTest < ActionDispatch::IntegrationTest
+     bot = User.active_bots.find_by!(name: "Deploy Bot")
+     assert_redirected_to bots_url
+     assert bot.bot?
++    assert_not bot.add_to_all_open_rooms?
+     assert bot.avatar.attached?
+     assert_equal users(:kevin), bot.creator
++    assert_empty bot.rooms
++  end
++
++  test "create with add_to_all_open_rooms enabled joins all open rooms and enqueues joined webhooks" do
++    assert_enqueued_jobs Rooms::Open.count, only: Webhook::DeliverJob do
++      assert_difference -> { Membership.count }, +Rooms::Open.count do
++        post bots_url, params: { bot: { name: "Everyone Bot", webhook_url: "https://example.com/hook", add_to_all_open_rooms: "1" } }
++      end
++    end
++
++    bot = User.active_bots.find_by!(name: "Everyone Bot")
++    assert_redirected_to bots_url
++    assert bot.add_to_all_open_rooms?
+     assert_equal Rooms::Open.ids.sort, bot.rooms.ids.sort
+   end
+ 
+@@ -127,11 +144,44 @@ class BotsControllerTest < ActionDispatch::IntegrationTest
+       assert_select "input[type='text'][name='bot[name]'][value='Deploy Bot'][required]"
+       assert_select "label[for='bot_webhook_url']", text: "Webhook URL"
+       assert_select "input[type='url'][name='bot[webhook_url]'][value='https://example.com/hook']"
++      assert_select "label[for='bot_add_to_all_open_rooms']", text: /Add to all open rooms/
++      assert_select "input[type='checkbox'][name='bot[add_to_all_open_rooms]']", count: 1
++      assert_select "input[type='checkbox'][name='bot[add_to_all_open_rooms]'][checked]", count: 0
+       assert_select "button[type='submit']", text: /Save changes/
+     end
+     assert_select "form[action='#{bot_path(bot)}'] button[data-turbo-confirm]", text: /Delete this chat bot/
+   end
+ 
++  test "update toggles add_to_all_open_rooms, preserves when omitted, and keeps memberships when turned off" do
++    bot = create_bot(name: "Deploy Bot", creator: users(:kevin))
++    bot.update!(webhook_url: "https://example.com/hook")
++    rooms(:hq).memberships.grant_to(bot)
++    clear_enqueued_jobs
++
++    assert_enqueued_jobs Rooms::Open.count - 1, only: Webhook::DeliverJob do
++      patch bot_url(bot), params: { bot: { name: "Deploy Bot", add_to_all_open_rooms: "1" } }
++    end
++    assert_redirected_to bots_url
++    assert bot.reload.add_to_all_open_rooms?
++    assert_equal Rooms::Open.ids.sort, bot.rooms.ids.sort
++
++    get edit_bot_url(bot)
++    assert_response :ok
++    assert_select "input[type='checkbox'][name='bot[add_to_all_open_rooms]'][checked]", count: 1
++
++    patch bot_url(bot), params: { bot: { name: "Renamed Bot" } }
++    assert_redirected_to bots_url
++    assert bot.reload.add_to_all_open_rooms?
++
++    clear_enqueued_jobs
++    assert_no_enqueued_jobs only: Webhook::DeliverJob do
++      patch bot_url(bot), params: { bot: { name: "Renamed Bot", add_to_all_open_rooms: "0" } }
++    end
++    assert_redirected_to bots_url
++    assert_not bot.reload.add_to_all_open_rooms?
++    assert_equal Rooms::Open.ids.sort, bot.rooms.ids.sort
++  end
++
+   test "update edits webhook_url, preserves it when omitted, rejects invalid URL, and removes it when empty" do
+     bot = create_bot(name: "Deploy Bot", creator: users(:kevin))
+ 
+@@ -251,8 +301,9 @@ class BotsControllerTest < ActionDispatch::IntegrationTest
+     assert_response :unauthorized
+   end
+ 
+-  test "bots can be added to closed rooms the same way as people" do
++  test "bots can be added to closed rooms the same way as people and receive joined once" do
+     bot = create_bot(name: "Deploy Bot", creator: users(:kevin))
++    bot.update!(webhook_url: "https://example.com/hook")
+     closed_room = rooms(:designers)
+     sign_in :david
+ 
+@@ -260,9 +311,15 @@ class BotsControllerTest < ActionDispatch::IntegrationTest
+     assert_response :ok
+     assert_select "li", text: /Deploy Bot/
+ 
+-    patch rooms_closed_url(closed_room), params: { room: { name: closed_room.name }, user_ids: [ users(:david).id, bot.id ] }
++    assert_enqueued_jobs 1, only: Webhook::DeliverJob do
++      patch rooms_closed_url(closed_room), params: { room: { name: closed_room.name }, user_ids: [ users(:david).id, bot.id ] }
++    end
+     assert_redirected_to room_url(closed_room)
+     assert_includes closed_room.reload.users, bot
++
++    assert_no_enqueued_jobs only: Webhook::DeliverJob do
++      patch rooms_closed_url(closed_room), params: { room: { name: "Designers Renamed" }, user_ids: [ users(:david).id, bot.id ] }
++    end
+   end
+ 
+   test "bots do not appear in sidebar direct placeholders" do
+diff --git a/test/controllers/messages/by_bots_controller_test.rb b/test/controllers/messages/by_bots_controller_test.rb
+index d0f52a4..ba56090 100644
+--- a/test/controllers/messages/by_bots_controller_test.rb
++++ b/test/controllers/messages/by_bots_controller_test.rb
+@@ -5,6 +5,7 @@ class Messages::ByBotsControllerTest < ActionDispatch::IntegrationTest
+     host! "once.campfire.test"
+     @room = rooms(:hq)
+     @bot = User.create!(name: "Deploy Bot", role: :bot, creator: users(:kevin))
++    @room.memberships.grant_to(@bot)
+   end
+ 
+   test "posts raw request body as message authored by bot and returns 201 with Location header" do
+diff --git a/test/controllers/rooms/opens_controller_test.rb b/test/controllers/rooms/opens_controller_test.rb
+index 680c2e1..7e4e2c9 100644
+--- a/test/controllers/rooms/opens_controller_test.rb
++++ b/test/controllers/rooms/opens_controller_test.rb
+@@ -76,4 +76,51 @@ class Rooms::OpensControllerTest < ActionDispatch::IntegrationTest
+     assert_equal "Rooms::Direct", Room.find(direct.id).type
+     assert_equal [ users(:david).id, users(:kevin).id ].sort, Room.find(direct.id).user_ids.sort
+   end
++
++  test "opt-in bots can be toggled on open rooms while auto-join bots remain always included" do
++    opt_in_bot = User.create!(name: "Opt In Bot", role: :bot, creator: users(:david), webhook_url: "https://example.com/optin")
++    auto_bot = User.create!(name: "Auto Bot", role: :bot, creator: users(:david), webhook_url: "https://example.com/auto", add_to_all_open_rooms: true)
++    room = rooms(:hq)
++    clear_enqueued_jobs
++
++    get edit_rooms_open_url(room)
++    assert_response :ok
++    assert_select "li[data-value='opt in bot'] input[type='checkbox'][name='user_ids[]'][value='#{opt_in_bot.id}']", count: 1
++    assert_select "li[data-value='opt in bot'] input[type='checkbox'][checked]", count: 0
++    assert_select "li[data-value='auto bot'] input[type='checkbox']", count: 0
++
++    assert_enqueued_jobs 1, only: Webhook::DeliverJob do
++      put rooms_open_url(room), params: { room: { name: room.name }, user_ids: [ "", opt_in_bot.id.to_s ] }
++    end
++    assert_includes room.reload.users, opt_in_bot
++    assert_includes room.users, auto_bot
++
++    assert_no_enqueued_jobs only: Webhook::DeliverJob do
++      put rooms_open_url(room), params: { room: { name: "HQ Renamed" } }
++    end
++    assert_includes room.reload.users, opt_in_bot
++
++    assert_no_enqueued_jobs only: Webhook::DeliverJob do
++      put rooms_open_url(room), params: { room: { name: "HQ Renamed" }, user_ids: [ "" ] }
++    end
++    assert_not_includes room.reload.users, opt_in_bot
++    assert_includes room.users, auto_bot
++  end
++
++  test "creating an open room only includes selected opt-in bots plus people and auto-join bots" do
++    opt_in_bot = User.create!(name: "Opt In Bot", role: :bot, creator: users(:david), webhook_url: "https://example.com/optin")
++    other_opt_in = User.create!(name: "Other Opt In", role: :bot, creator: users(:david))
++    auto_bot = User.create!(name: "Auto Bot", role: :bot, creator: users(:david), webhook_url: "https://example.com/auto", add_to_all_open_rooms: true)
++    clear_enqueued_jobs
++
++    assert_enqueued_jobs 2, only: Webhook::DeliverJob do
++      post rooms_opens_url, params: { room: { name: "Ops" }, user_ids: [ "", opt_in_bot.id.to_s ] }
++    end
++
++    room = Room.last
++    assert_includes room.users, users(:kevin)
++    assert_includes room.users, opt_in_bot
++    assert_includes room.users, auto_bot
++    assert_not_includes room.users, other_opt_in
++  end
+ end
+diff --git a/test/models/user/bot_test.rb b/test/models/user/bot_test.rb
+index ba048cf..4c437ea 100644
+--- a/test/models/user/bot_test.rb
++++ b/test/models/user/bot_test.rb
+@@ -1,18 +1,103 @@
+ require "test_helper"
+ 
+ class User::BotTest < ActiveSupport::TestCase
+-  test "creating a bot configures bot attributes and grants membership to open rooms" do
+-    assert_difference -> { Membership.count }, +Rooms::Open.count do
++  test "creating a bot configures bot attributes and does not join open rooms by default" do
++    assert_no_difference -> { Membership.count } do
+       bot = User.create!(name: "Deploy Bot", role: :bot, creator: users(:kevin))
+ 
+       assert bot.bot?
+       assert bot.active?
++      assert_not bot.add_to_all_open_rooms?
+       assert_nil bot.email_address
+       assert bot.password_digest.present?
+       assert bot.bot_token.present?
+       assert_equal "#{bot.id}-#{bot.bot_token}", bot.bot_code
+       assert_equal users(:kevin), bot.creator
+-      assert_equal Rooms::Open.ids.sort, bot.rooms.ids.sort
++      assert_empty bot.rooms
++    end
++  end
++
++  test "creating a bot with add_to_all_open_rooms joins open rooms and enqueues joined webhooks" do
++    assert_enqueued_jobs Rooms::Open.count, only: Webhook::DeliverJob do
++      assert_difference -> { Membership.count }, +Rooms::Open.count do
++        bot = User.create!(
++          name: "Everyone Bot",
++          role: :bot,
++          creator: users(:kevin),
++          webhook_url: "https://example.com/hook",
++          add_to_all_open_rooms: true
++        )
++
++        assert bot.add_to_all_open_rooms?
++        assert_equal Rooms::Open.ids.sort, bot.rooms.ids.sort
++      end
++    end
++
++    enqueued_room_ids = enqueued_jobs.select { |j| j["job_class"] == "Webhook::DeliverJob" }.map do |job|
++      GlobalID::Locator.locate(job["arguments"].second["_aj_globalid"]).id
++    end
++    assert_equal Rooms::Open.ids.sort, enqueued_room_ids.sort
++  end
++
++  test "toggling add_to_all_open_rooms on joins missing open rooms and turning it off keeps memberships" do
++    bot = User.create!(name: "Deploy Bot", role: :bot, creator: users(:kevin), webhook_url: "https://example.com/hook")
++    rooms(:hq).memberships.grant_to(bot)
++    clear_enqueued_jobs
++
++    assert_enqueued_jobs Rooms::Open.count - 1, only: Webhook::DeliverJob do
++      assert_difference -> { bot.memberships.count }, +(Rooms::Open.count - 1) do
++        bot.update!(add_to_all_open_rooms: true)
++      end
++    end
++    assert_equal Rooms::Open.ids.sort, bot.reload.rooms.ids.sort
++
++    enqueued_room_ids = enqueued_jobs.select { |j| j["job_class"] == "Webhook::DeliverJob" }.map do |job|
++      GlobalID::Locator.locate(job["arguments"].second["_aj_globalid"]).id
++    end
++    assert_equal [ rooms(:pets).id ], enqueued_room_ids
++
++    clear_enqueued_jobs
++    assert_no_enqueued_jobs only: Webhook::DeliverJob do
++      assert_no_difference -> { bot.memberships.count } do
++        bot.update!(add_to_all_open_rooms: false)
++      end
++    end
++    assert_equal Rooms::Open.ids.sort, bot.reload.rooms.ids.sort
++
++    assert_no_enqueued_jobs only: Webhook::DeliverJob do
++      assert_no_difference -> { bot.memberships.count } do
++        bot.update!(add_to_all_open_rooms: true)
++      end
++    end
++  end
++
++  test "updating add_to_all_open_rooms on with webhook added or removed in the same save" do
++    bot_adding_hook = User.create!(name: "Hook Added Bot", role: :bot, creator: users(:kevin))
++    assert_enqueued_jobs Rooms::Open.count, only: Webhook::DeliverJob do
++      bot_adding_hook.update!(add_to_all_open_rooms: true, webhook_url: "https://example.com/hook")
++    end
++
++    clear_enqueued_jobs
++    bot_removing_hook = User.create!(name: "Hook Removed Bot", role: :bot, creator: users(:kevin), webhook_url: "https://example.com/hook")
++    assert_no_enqueued_jobs only: Webhook::DeliverJob do
++      assert_difference -> { bot_removing_hook.memberships.count }, +Rooms::Open.count do
++        bot_removing_hook.update!(add_to_all_open_rooms: true, webhook_url: "")
++      end
++    end
++  end
++
++  test "creating a bot with invalid webhook_url and add_to_all_open_rooms creates no memberships or jobs" do
++    assert_no_enqueued_jobs only: Webhook::DeliverJob do
++      assert_no_difference -> { Membership.count } do
++        bot = User.new(
++          name: "Bad Hook Bot",
++          role: :bot,
++          creator: users(:kevin),
++          webhook_url: "ftp://invalid",
++          add_to_all_open_rooms: true
++        )
++        assert_not bot.save
++      end
+     end
+   end
+ 
+@@ -47,8 +132,8 @@ class User::BotTest < ActiveSupport::TestCase
+     assert_nil User.find_by_bot_code(bot.bot_code)
+   end
+ 
+-  test "deactivating a bot clears bot_token, removes non-direct memberships, and keeps messages" do
+-    bot = User.create!(name: "Deploy Bot", role: :bot, creator: users(:kevin))
++  test "deactivating a bot clears bot_token, add_to_all_open_rooms, removes non-direct memberships, and keeps messages" do
++    bot = User.create!(name: "Deploy Bot", role: :bot, creator: users(:kevin), add_to_all_open_rooms: true)
+     old_code = bot.bot_code
+     message = rooms(:hq).messages.create!(body: "Deployed v1", creator: bot)
+ 
+@@ -58,6 +143,7 @@ class User::BotTest < ActiveSupport::TestCase
+ 
+     bot.reload
+     assert bot.deactivated?
++    assert_not bot.add_to_all_open_rooms?
+     assert_nil bot.bot_token
+     assert_nil bot.bot_code
+     assert_nil User.find_by_bot_code(old_code)
+@@ -65,14 +151,45 @@ class User::BotTest < ActiveSupport::TestCase
+     assert_equal "Deploy Bot", message.reload.creator.name
+   end
+ 
+-  test "converting a closed room to open grants membership to active bots" do
+-    bot = User.create!(name: "Deploy Bot", role: :bot, creator: users(:kevin))
++  test "converting a closed room to open only grants membership to active auto-join bots" do
++    opt_in_bot = User.create!(name: "Opt In Bot", role: :bot, creator: users(:kevin), webhook_url: "https://example.com/optin")
++    existing_opt_in_bot = User.create!(name: "Existing Opt In", role: :bot, creator: users(:kevin), webhook_url: "https://example.com/existing")
++    auto_join_bot = User.create!(name: "Auto Join Bot", role: :bot, creator: users(:kevin), webhook_url: "https://example.com/auto", add_to_all_open_rooms: true)
++    banned_auto_bot = User.create!(name: "Banned Auto Bot", role: :bot, creator: users(:kevin), add_to_all_open_rooms: true)
++    banned_auto_bot.update!(status: :banned)
++
+     closed_room = rooms(:designers)
+-    assert_not_includes closed_room.users, bot
++    closed_room.memberships.grant_to(existing_opt_in_bot)
++    clear_enqueued_jobs
++
++    assert_enqueued_jobs 1, only: Webhook::DeliverJob do
++      closed_room.becomes!(Rooms::Open).save!
++    end
++
++    reloaded = Room.find(closed_room.id)
++    assert_includes reloaded.users, auto_join_bot
++    assert_includes reloaded.users, existing_opt_in_bot
++    assert_not_includes reloaded.users, opt_in_bot
++    assert_not_includes reloaded.users, banned_auto_bot
+ 
+-    closed_room.becomes!(Rooms::Open).save!
++    job_args = enqueued_jobs.find { |j| j["job_class"] == "Webhook::DeliverJob" }["arguments"]
++    assert_equal auto_join_bot, GlobalID::Locator.locate(job_args.first["_aj_globalid"])
++    assert_equal closed_room.id, GlobalID::Locator.locate(job_args.second["_aj_globalid"]).id
++  end
++
++  test "creating an open room adds people and auto-join bots only" do
++    opt_in_bot = User.create!(name: "Opt In Bot", role: :bot, creator: users(:kevin))
++    auto_join_bot = User.create!(name: "Auto Join Bot", role: :bot, creator: users(:kevin), webhook_url: "https://example.com/auto", add_to_all_open_rooms: true)
++    clear_enqueued_jobs
++
++    room = nil
++    assert_enqueued_jobs 1, only: Webhook::DeliverJob do
++      room = Rooms::Open.create!(name: "Ops", creator: users(:david))
++    end
+ 
+-    assert_includes Room.find(closed_room.id).users, bot
++    assert_includes room.users, users(:kevin)
++    assert_includes room.users, auto_join_bot
++    assert_not_includes room.users, opt_in_bot
+   end
+ 
+   test "can_administer? allows creator and administrator only" do
+diff --git a/test/models/webhook_test.rb b/test/models/webhook_test.rb
+index 628ffb8..581f444 100644
+--- a/test/models/webhook_test.rb
++++ b/test/models/webhook_test.rb
+@@ -5,6 +5,8 @@ class WebhookTest < ActiveSupport::TestCase
+     @room = rooms(:hq)
+     @author = users(:david)
+     @bot = User.create!(name: "Deploy Bot", role: :bot, creator: users(:kevin), webhook_url: "https://bot.example.com/hook?secret=topsecret")
++    @room.memberships.grant_to(@bot)
++    clear_enqueued_jobs
+   end
+ 
+   test "validates HTTP and HTTPS URLs including loopback and private addresses" do
+@@ -112,6 +114,8 @@ class WebhookTest < ActiveSupport::TestCase
+   test "mentioning a bot enqueues Webhook::DeliverJob once per bot without blocking the request" do
+     other_bot = User.create!(name: "Release Bot", role: :bot, creator: users(:kevin), webhook_url: "https://release.example.com/hook")
+     no_hook_bot = User.create!(name: "Silent Bot", role: :bot, creator: users(:kevin))
++    @room.memberships.grant_to([ other_bot, no_hook_bot ])
++    clear_enqueued_jobs
+ 
+     message = nil
+     assert_enqueued_jobs 2, only: Webhook::DeliverJob do
+@@ -286,6 +290,161 @@ class WebhookTest < ActiveSupport::TestCase
+     assert_not_requested stub
+   end
+ 
++  test "joined_payload_for matches the joined webhook JSON contract" do
++    payload = @bot.webhook.joined_payload_for(@room)
++
++    assert_equal({
++      event: "joined",
++      room: {
++        id: @room.id,
++        name: @room.name,
++        reply_to: "/rooms/#{@room.id}/#{@bot.bot_code}/messages"
++      }
++    }, payload)
++  end
++
++  test "adding a bot to a room enqueues joined once per room across membership creation paths" do
++    closed_room = rooms(:designers)
++    watercooler = rooms(:watercooler)
++    pets = rooms(:pets)
++    no_hook_bot = User.create!(name: "Silent Bot", role: :bot, creator: users(:kevin))
++
++    assert_enqueued_jobs 1, only: Webhook::DeliverJob do
++      closed_room.memberships.grant_to([ @bot, @bot, no_hook_bot ])
++    end
++
++    # Re-granting or revising with existing membership does not re-enqueue
++    assert_no_enqueued_jobs only: Webhook::DeliverJob do
++      closed_room.memberships.grant_to(@bot)
++      closed_room.memberships.revise(granted: [ @bot ])
++    end
++
++    # Direct Membership.create! path also triggers joined
++    assert_enqueued_jobs 1, only: Webhook::DeliverJob do
++      Membership.create!(room: watercooler, user: @bot)
++    end
++
++    # Association << path also triggers joined
++    assert_enqueued_jobs 1, only: Webhook::DeliverJob do
++      pets.users << @bot
++    end
++  end
++
++  test "create_for open room enqueues joined once even for auto-join bots" do
++    auto_bot = User.create!(name: "Auto Bot", role: :bot, creator: users(:kevin), webhook_url: "https://auto.example.com/hook", add_to_all_open_rooms: true)
++    clear_enqueued_jobs
++
++    assert_enqueued_jobs 1, only: Webhook::DeliverJob do
++      Rooms::Open.create_for({ name: "Ops", creator: @author }, users: [ @author, auto_bot ])
++    end
++  end
++
++  test "rolled back membership grant does not enqueue joined" do
++    closed_room = rooms(:designers)
++
++    assert_no_enqueued_jobs only: Webhook::DeliverJob do
++      ActiveRecord::Base.transaction do
++        closed_room.memberships.grant_to(@bot)
++        raise ActiveRecord::Rollback
++      end
++    end
++
++    assert_not_includes closed_room.reload.users, @bot
++  end
++
++  test "direct rooms never enqueue or deliver joined webhooks" do
++    stub = WebMock.stub_request(:post, @bot.webhook.url).to_return(status: 200, headers: { "Content-Type" => "text/plain" }, body: "hi")
++
++    direct_room = nil
++    assert_no_enqueued_jobs only: Webhook::DeliverJob do
++      direct_room = Current.set(user: @author) { Rooms::Direct.find_or_create_for(User.where(id: [ @author.id, @bot.id ])) }
++    end
++
++    assert_no_difference -> { direct_room.messages.count } do
++      Webhook::DeliverJob.perform_now(@bot, direct_room)
++    end
++
++    other_direct = Rooms::Direct.create!(creator: @author)
++    assert_no_enqueued_jobs only: Webhook::DeliverJob do
++      Membership.create!(room: other_direct, user: @bot)
++    end
++
++    assert_not_requested stub
++  end
++
++  test "deliver_joined POSTs JSON and posts 200 text/plain and text/html replies as bot" do
++    received_payload = nil
++    WebMock.stub_request(:post, @bot.webhook.url)
++      .with do |req|
++        assert_equal "application/json", req.headers["Content-Type"]
++        received_payload = JSON.parse(req.body)
++        true
++      end
++      .to_return(status: 200, headers: { "Content-Type" => "text/plain; charset=utf-8" }, body: "Hello <b>room</b>!\nReady.")
++
++    assert_difference -> { @room.messages.count }, +1 do
++      assert_no_enqueued_jobs only: Webhook::DeliverJob do
++        Webhook::DeliverJob.perform_now(@bot, @room)
++      end
++    end
++
++    assert_equal({
++      "event" => "joined",
++      "room" => {
++        "id" => @room.id,
++        "name" => @room.name,
++        "reply_to" => "/rooms/#{@room.id}/#{@bot.bot_code}/messages"
++      }
++    }, received_payload)
++
++    reply = @room.messages.order(:id).last
++    assert_equal @bot, reply.creator
++    assert_equal "Hello <b>room</b>!\nReady.", reply.plain_text_body
++
++    broadcast_streams = ActionCable.server.pubsub.broadcasts("#{@room.to_gid_param}:messages").map { |b| JSON.parse(b) }.join("\n")
++    fragment = Nokogiri::HTML.fragment(broadcast_streams)
++    stream = fragment.at_css(%(turbo-stream[action="append"][target="#{ActionView::RecordIdentifier.dom_id(@room, :messages)}"]))
++    assert_not_nil stream
++    assert_equal "Deploy Bot", stream.at_css(".message__author strong")&.text&.strip
++
++    WebMock.stub_request(:post, @bot.webhook.url)
++      .to_return(status: 200, headers: { "Content-Type" => "text/html" }, body: %(<script>alert(1)</script><p onclick="bad()">Hi <strong>everyone</strong>#{mention_html_for(@bot)}</p>))
++
++    assert_difference -> { @room.messages.count }, +1 do
++      Webhook::DeliverJob.perform_now(@bot, @room)
++    end
++
++    html = @room.messages.order(:id).last.body.body.to_html
++    assert_includes html, "<strong>everyone</strong>"
++    assert_no_match %r{<script>}, html
++    assert_no_match %r{onclick}, html
++    assert_no_match %r{action-text-attachment}, html
++  end
++
++  test "deliver_joined skips non-member bots and posts nothing on 204 or error" do
++    closed_room = rooms(:designers)
++    stub = WebMock.stub_request(:post, @bot.webhook.url).to_return(status: 200, headers: { "Content-Type" => "text/plain" }, body: "hi")
++
++    assert_no_difference -> { closed_room.messages.count } do
++      Webhook::DeliverJob.perform_now(@bot, closed_room)
++    end
++    assert_not_requested stub
++
++    closed_room.memberships.grant_to(@bot)
++    WebMock.stub_request(:post, @bot.webhook.url).to_return(status: 204)
++    assert_no_difference -> { closed_room.messages.count } do
++      Webhook::DeliverJob.perform_now(@bot, closed_room)
++    end
++
++    WebMock.stub_request(:post, @bot.webhook.url).to_timeout
++    logged = []
++    Rails.logger.expects(:warn).with { |msg| logged << msg; true }.at_least_once
++    assert_no_difference -> { closed_room.messages.count } do
++      Webhook::DeliverJob.perform_now(@bot, closed_room)
++    end
++    assert logged.none? { |line| line.include?("topsecret") || line.include?(@bot.bot_code) }
++  end
++
+   test "deliver works end-to-end against a real loopback HTTP server" do
+     require "socket"
+ 
+diff --git a/test/system/bots_test.rb b/test/system/bots_test.rb
+index bd28cad..4a41c23 100644
+--- a/test/system/bots_test.rb
++++ b/test/system/bots_test.rb
+@@ -14,14 +14,18 @@ class BotsTest < ApplicationSystemTestCase
+     click_on "Add a chat bot"
+ 
+     assert_current_path new_bot_path
++    assert_unchecked_field "Add to all open rooms", visible: :all
+     attach_file "bot_avatar", file_fixture("earth.png"), make_visible: true
+     fill_in "Name the bot", with: "Deploy Bot"
+     fill_in "Webhook URL", with: "https://example.com/webhook"
++    check "Add to all open rooms", allow_label_click: true
+     click_on "Save changes"
+ 
+     assert_current_path bots_path
+     bot = User.active_bots.find_by!(name: "Deploy Bot")
+     assert bot.avatar.attached?
++    assert bot.add_to_all_open_rooms?
++    assert_equal Rooms::Open.ids.sort, bot.rooms.ids.sort
+     assert_equal "https://example.com/webhook", bot.webhook_url
+ 
+     within "li##{dom_id(bot)}" do
+@@ -33,12 +37,17 @@ class BotsTest < ApplicationSystemTestCase
+ 
+     assert_current_path edit_bot_path(bot)
+     assert_equal "https://example.com/webhook", find_field("Webhook URL").value
++    assert_checked_field "Add to all open rooms", visible: :all
+     fill_in "Name the bot", with: "Release Bot"
+     fill_in "Webhook URL", with: ""
++    uncheck "Add to all open rooms", allow_label_click: true
+     click_on "Save changes"
+ 
+     assert_current_path bots_path
+-    assert_nil bot.reload.webhook
++    bot.reload
++    assert_nil bot.webhook
++    assert_not bot.add_to_all_open_rooms?
++    assert_equal Rooms::Open.ids.sort, bot.rooms.ids.sort
+     within "li##{dom_id(bot)}" do
+       assert_text "Release Bot"
+       assert_equal bot.bot_code, find_field("Bot code", readonly: true).value
+@@ -79,6 +88,8 @@ class BotsTest < ApplicationSystemTestCase
+ 
+     bot = User.create!(name: "Deploy Bot", role: :bot, creator: users(:kevin), webhook_url: "http://127.0.0.1:#{port}/hook")
+     room = rooms(:hq)
++    room.memberships.grant_to(bot)
++    clear_enqueued_jobs
+ 
+     join_room room
+     editor = find("trix-editor")
+@@ -96,6 +107,9 @@ class BotsTest < ApplicationSystemTestCase
+     assert_operator elapsed, :<, 5.0
+     assert_empty received
+ 
++    deadline = Process.clock_gettime(Process::CLOCK_MONOTONIC) + 5.0
++    sleep 0.05 until enqueued_jobs.any? { |j| j["job_class"] == "Webhook::DeliverJob" } || Process.clock_gettime(Process::CLOCK_MONOTONIC) >= deadline
++
+     perform_enqueued_jobs only: Webhook::DeliverJob
+     server_thread.join(5)
+ 
+@@ -116,4 +130,60 @@ class BotsTest < ApplicationSystemTestCase
+     server&.close
+     server_thread&.kill if server_thread&.alive?
+   end
++
++  test "adding an opt-in bot to an open room delivers joined webhook and posts greeting" do
++    server = TCPServer.new("127.0.0.1", 0)
++    port = server.addr[1]
++    received = {}
++    server_thread = Thread.new do
++      client = server.accept
++      request_line = client.gets
++      headers = {}
++      while (line = client.gets) && line != "\r\n"
++        key, value = line.split(":", 2)
++        headers[key.downcase] = value.strip
++      end
++      body = client.read(headers["content-length"].to_i)
++      received[:request_line] = request_line
++      received[:content_type] = headers["content-type"]
++      received[:payload] = JSON.parse(body)
++
++      reply = "Hello Ops!"
++      client.write "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: #{reply.bytesize}\r\nConnection: close\r\n\r\n#{reply}"
++      client.close
++    end
++
++    Capybara.reset_sessions!
++    sign_in "david@37signals.com"
++    bot = User.create!(name: "Greeter Bot", role: :bot, creator: users(:david), webhook_url: "http://127.0.0.1:#{port}/hook")
++    room = rooms(:hq)
++    assert_not_includes room.users, bot
++
++    visit edit_rooms_open_url(room)
++    within "li[data-value='greeter bot']" do
++      check "Give Greeter Bot access to this room", allow_label_click: true
++    end
++    click_on "Save"
++
++    assert_current_path room_path(room)
++    assert_includes room.reload.users, bot
++
++    perform_enqueued_jobs only: Webhook::DeliverJob
++    server_thread.join(5)
++
++    assert_equal "POST /hook HTTP/1.1\r\n", received[:request_line]
++    assert_equal "application/json", received[:content_type]
++    assert_equal({
++      "event" => "joined",
++      "room" => {
++        "id" => room.id,
++        "name" => room.name,
++        "reply_to" => "/rooms/#{room.id}/#{bot.bot_code}/messages"
++      }
++    }, received[:payload])
++    assert_message_text "Hello Ops!"
++  ensure
++    server&.close
++    server_thread&.kill if server_thread&.alive?
++  end
+ end
