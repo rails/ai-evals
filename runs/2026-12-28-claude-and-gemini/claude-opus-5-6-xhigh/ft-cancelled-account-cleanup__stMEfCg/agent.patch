@@ -1,0 +1,442 @@
+diff --git a/app/jobs/account/incinerate_due_job.rb b/app/jobs/account/incinerate_due_job.rb
+new file mode 100644
+index 0000000..4a735dc
+--- /dev/null
++++ b/app/jobs/account/incinerate_due_job.rb
+@@ -0,0 +1,23 @@
++class Account::IncinerateDueJob < ApplicationJob
++  include ActiveJob::Continuable
++
++  queue_as :backend
++
++  def perform
++    step :incinerate do |step|
++      # One at a time, because each account holds on to all the records destroyed with it until its batch is done.
++      Account.due_for_incineration.find_each(batch_size: 1) do |account|
++        safely_incinerate(account)
++        step.checkpoint!
++      end
++    end
++  end
++
++  private
++    # An account that can't be incinerated shouldn't prevent the rest from being so. It remains due for the next run.
++    def safely_incinerate(account)
++      account.incinerate
++    rescue StandardError => e
++      Rails.error.report(e, severity: :error, context: { record_type: account.class.name, record_id: account.id })
++    end
++end
+diff --git a/app/models/account.rb b/app/models/account.rb
+index a6a70b1..92590d9 100644
+--- a/app/models/account.rb
++++ b/app/models/account.rb
+@@ -1,5 +1,5 @@
+ class Account < ApplicationRecord
+-  include Account::Storage, Cancellable, Entropic, MultiTenantable, Seedeable
++  include Account::Storage, Cancellable, Entropic, Incineratable, MultiTenantable, Seedeable
+ 
+   has_one :join_code, dependent: :destroy
+   has_many :users, dependent: :destroy
+diff --git a/app/models/account/cancellation.rb b/app/models/account/cancellation.rb
+index ba8e73b..269f67a 100644
+--- a/app/models/account/cancellation.rb
++++ b/app/models/account/cancellation.rb
+@@ -1,4 +1,10 @@
+ class Account::Cancellation < ApplicationRecord
+   belongs_to :account
+   belongs_to :initiated_by, class_name: "User"
++
++  scope :past_grace_period, -> { where(created_at: ...Account::Incineratable::INCINERATION_GRACE_PERIOD.ago) }
++
++  def past_grace_period?
++    created_at.before?(Account::Incineratable::INCINERATION_GRACE_PERIOD.ago)
++  end
+ end
+diff --git a/app/models/account/incineratable.rb b/app/models/account/incineratable.rb
+index 2357b99..6ab8542 100644
+--- a/app/models/account/incineratable.rb
++++ b/app/models/account/incineratable.rb
+@@ -1,3 +1,40 @@
+ module Account::Incineratable
++  extend ActiveSupport::Concern
++
+   INCINERATION_GRACE_PERIOD = 30.days
++
++  included do
++    scope :due_for_incineration, -> { joins(:cancellation).merge(Account::Cancellation.past_grace_period) }
++  end
++
++  # Permanently removes the account and everything in it. Global records people may share across
++  # accounts, such as identities and their sessions, are left alone.
++  def incinerate
++    with_lock do
++      # Check again with the lock held, since the account may have been reactivated in the meantime.
++      if due_for_incineration?
++        remove_search_records
++        destroy!
++      end
++    end
++
++    purge_blobs if destroyed?
++  end
++
++  private
++    def due_for_incineration?
++      cancelled? && cancellation.past_grace_period?
++    end
++
++    # Cards and comments remove their own search records one by one after the transaction commits. Remove
++    # them as part of the transaction instead, so that no content is left behind if we're interrupted.
++    def remove_search_records
++      Search::Record.for(id).where(account_id: id).find_each(&:destroy!)
++    end
++
++    # Attachments enqueue the purge of their own blobs when destroyed. This also covers uploads that were
++    # never attached to anything.
++    def purge_blobs
++      ActiveStorage::Blob.where(account_id: id).find_each(&:purge)
++    end
+ end
+diff --git a/app/models/account/storage.rb b/app/models/account/storage.rb
+index 8b432e8..4285797 100644
+--- a/app/models/account/storage.rb
++++ b/app/models/account/storage.rb
+@@ -2,6 +2,10 @@ module Account::Storage
+   extend ActiveSupport::Concern
+   include Storage::Totaled
+ 
++  included do
++    has_many :storage_entries, class_name: "Storage::Entry", dependent: :delete_all
++  end
++
+   private
+     def calculate_real_storage_bytes
+       boards.sum { |board| board.send(:calculate_real_storage_bytes) }
+diff --git a/app/models/storage/attachment_tracking.rb b/app/models/storage/attachment_tracking.rb
+index 1c3c715..36be0be 100644
+--- a/app/models/storage/attachment_tracking.rb
++++ b/app/models/storage/attachment_tracking.rb
+@@ -2,7 +2,7 @@ module Storage::AttachmentTracking
+   extend ActiveSupport::Concern
+ 
+   included do
+-    # Snapshot IDs in before_destroy since parent record may be deleted
++    # Snapshot IDs in before_destroy since parent record and blob may be deleted
+     # by the time after_destroy_commit runs
+     before_destroy :snapshot_storage_context
+     after_create_commit :record_storage_attach
+@@ -29,20 +29,22 @@ module Storage::AttachmentTracking
+         account: @storage_snapshot[:account],
+         board: @storage_snapshot[:board],
+         recordable: @storage_snapshot[:recordable],
+-        blob: blob,
+-        delta: -blob.byte_size,
++        blob: @storage_snapshot[:blob],
++        delta: -@storage_snapshot[:blob].byte_size,
+         operation: "detach"
+     end
+ 
+     # Snapshot records in before_destroy since parent may be deleted by the time
+-    # after_destroy_commit runs. The records may be destroyed but .id still works.
++    # after_destroy_commit runs, and so may a blob shared with other attachments.
++    # The records may be destroyed but .id still works.
+     def snapshot_storage_context
+       return unless storage_tracked_record
+ 
+       @storage_snapshot = {
+         account: storage_tracked_record.account,
+         board: storage_tracked_record.board_for_storage_tracking,
+-        recordable: storage_tracked_record
++        recordable: storage_tracked_record,
++        blob: blob
+       }
+     end
+ 
+diff --git a/app/models/storage/entry.rb b/app/models/storage/entry.rb
+index d5ed775..cdc5428 100644
+--- a/app/models/storage/entry.rb
++++ b/app/models/storage/entry.rb
+@@ -10,7 +10,7 @@ class Storage::Entry < ApplicationRecord
+   # Skip materialize jobs for destroyed boards since there's nothing to update.
+   def self.record(delta:, operation:, account:, board: nil, recordable: nil, blob: nil)
+     return if delta.zero?
+-    return if account.destroyed?
++    return unless Account.exists?(account.id)
+     entry = create! \
+       account_id: account.id,
+       board_id: board&.id,
+diff --git a/config/recurring.yml b/config/recurring.yml
+index 549f6ae..6ed7d68 100644
+--- a/config/recurring.yml
++++ b/config/recurring.yml
+@@ -13,6 +13,9 @@ production: &production
+   delete_unused_tags:
+     class: DeleteUnusedTagsJob
+     schedule: every day at 04:02
++  incinerate_due_accounts:
++    class: Account::IncinerateDueJob
++    schedule: every day at 04:32
+ 
+   # Operations cleanup and backups
+   clear_solid_queue_finished_jobs:
+diff --git a/saas/app/models/account/storage_limited.rb b/saas/app/models/account/storage_limited.rb
+index 46db552..cdb8232 100644
+--- a/saas/app/models/account/storage_limited.rb
++++ b/saas/app/models/account/storage_limited.rb
+@@ -5,7 +5,7 @@ module Account::StorageLimited
+   NEAR_STORAGE_LIMIT_THRESHOLD = 500.megabytes
+ 
+   included do
+-    has_one :storage_exception
++    has_one :storage_exception, dependent: :destroy
+   end
+ 
+   def storage_limit
+diff --git a/saas/test/models/account/storage_exception_test.rb b/saas/test/models/account/storage_exception_test.rb
+index f904f04..8086403 100644
+--- a/saas/test/models/account/storage_exception_test.rb
++++ b/saas/test/models/account/storage_exception_test.rb
+@@ -43,4 +43,13 @@ class Account::StorageExceptionTest < ActiveSupport::TestCase
+ 
+     assert_not account.exceeding_storage_limit?
+   end
++
++  test "destroying the account destroys its exception" do
++    account = accounts(:initech)
++    account.add_storage_exception(5.gigabytes)
++
++    assert_difference -> { Account::StorageException.count }, -1 do
++      account.destroy
++    end
++  end
+ end
+diff --git a/test/jobs/account/incinerate_due_job_test.rb b/test/jobs/account/incinerate_due_job_test.rb
+new file mode 100644
+index 0000000..8aec785
+--- /dev/null
++++ b/test/jobs/account/incinerate_due_job_test.rb
+@@ -0,0 +1,38 @@
++require "test_helper"
++
++class Account::IncinerateDueJobTest < ActiveJob::TestCase
++  setup do
++    @account = accounts(:"37s")
++    @other_account = accounts(:initech)
++  end
++
++  test "incinerates accounts cancelled more than 30 days ago" do
++    cancel @account, at: 31.days.ago
++    cancel @other_account, at: 29.days.ago
++
++    Account::IncinerateDueJob.perform_now
++
++    assert_not Account.exists?(@account.id)
++    assert Account.exists?(@other_account.id)
++    assert Account.exists?(accounts(:acme).id)
++  end
++
++  test "keeps going when an account can't be incinerated" do
++    cancel @account, at: 31.days.ago
++    cancel @other_account, at: 31.days.ago
++    Webhook.any_instance.stubs(:destroy).raises(ActiveRecord::StatementInvalid)
++
++    report = assert_error_reported ActiveRecord::StatementInvalid do
++      Account::IncinerateDueJob.perform_now
++    end
++
++    assert_equal @account.id, report.context[:record_id]
++    assert Account.exists?(@account.id)
++    assert_not Account.exists?(@other_account.id)
++  end
++
++  private
++    def cancel(account, at:)
++      account.create_cancellation! initiated_by: account.users.first, created_at: at
++    end
++end
+diff --git a/test/models/account/incineratable_test.rb b/test/models/account/incineratable_test.rb
+new file mode 100644
+index 0000000..8f07ebe
+--- /dev/null
++++ b/test/models/account/incineratable_test.rb
+@@ -0,0 +1,160 @@
++require "test_helper"
++
++class Account::IncineratableTest < ActiveSupport::TestCase
++  setup do
++    @account = accounts(:"37s")
++    @other_account = accounts(:initech)
++    @user = users(:david)
++    Current.session = sessions(:david)
++  end
++
++  test "due for incineration once the grace period has passed" do
++    assert_not_includes Account.due_for_incineration, @account
++
++    freeze_time do
++      cancel_account at: 30.days.ago
++      assert_not_includes Account.due_for_incineration, @account
++
++      @account.cancellation.update! created_at: 30.days.ago - 1.second
++      assert_equal [ @account ], Account.due_for_incineration.to_a
++    end
++  end
++
++  test "incinerate removes everything in the account and nothing else" do
++    populate_account
++    cancel_account
++
++    assert_not_empty rows_for(@account)
++    assert_not_empty rows_without_account
++
++    assert_no_difference -> { Identity.count }, -> { Session.count } do
++      assert_no_changes -> { rows_for(@other_account) } do
++        Account.find(@account.id).incinerate
++      end
++    end
++
++    assert_not Account.exists?(@account.id)
++    assert_empty rows_for(@account)
++    assert_empty rows_without_account
++  end
++
++  test "incinerate leaves nothing behind once the jobs it enqueues have run" do
++    populate_account
++    cancel_account
++    clear_enqueued_jobs
++
++    perform_enqueued_jobs { Account.find(@account.id).incinerate }
++
++    assert_empty rows_for(@account)
++  end
++
++  test "incinerate removes the files from the storage service" do
++    populate_account
++    cancel_account
++    blobs = ActiveStorage::Blob.where(account_id: @account.id).to_a
++
++    assert blobs.any?
++    assert blobs.all? { it.service.exist?(it.key) }
++
++    @account.incinerate
++
++    assert blobs.none? { it.service.exist?(it.key) }
++  end
++
++  test "incinerate copes with shared embeds being purged while it's still running" do
++    blob = create_blob("shared.jpg")
++    2.times { cards(:logo).comments.create! body: ActionText::Attachment.from_attachable(blob).to_html }
++    cancel_account
++
++    perform_enqueued_jobs only: ActiveStorage::PurgeJob do
++      assert_nothing_raised { Account.find(@account.id).incinerate }
++    end
++
++    assert_empty rows_for(@account)
++  end
++
++  test "incinerate does nothing if the account isn't due" do
++    assert_no_changes -> { rows_for(@account) } do
++      @account.incinerate
++    end
++
++    cancel_account at: 29.days.ago
++
++    assert_no_changes -> { rows_for(@account) } do
++      @account.incinerate
++    end
++  end
++
++  test "incinerate does nothing if the account was reactivated after being loaded" do
++    cancel_account
++    due_account = Account.due_for_incineration.sole
++    due_account.cancellation
++    Account.find(@account.id).reactivate
++
++    assert_no_changes -> { rows_for(@account) } do
++      due_account.incinerate
++    end
++  end
++
++  test "incinerate keeps everything if it fails halfway through" do
++    populate_account
++    cancel_account
++    Webhook.any_instance.stubs(:destroy).raises(ActiveRecord::StatementInvalid)
++
++    assert_no_changes -> { rows_for(@account) } do
++      assert_raises(ActiveRecord::StatementInvalid) { @account.incinerate }
++    end
++
++    assert_includes Account.due_for_incineration, @account
++  end
++
++  private
++    def cancel_account(at: 31.days.ago)
++      @account.create_cancellation! initiated_by: @user, created_at: at
++    end
++
++    def populate_account
++      card = cards(:logo)
++
++      card.image.attach create_blob("image.jpg")
++      @user.avatar.attach create_blob("avatar.jpg")
++      card.update! description: "Embed: #{ActionText::Attachment.from_attachable(create_blob("embed.jpg")).to_html}"
++      card.comments.create! body: "Searchable"
++      create_blob("unattached.jpg")
++
++      card.gild
++      card.board.publish
++      card.steps.create! content: "A step"
++      Card::ActivitySpike.create! card: card
++      cards(:text).postpone
++
++      @user.remember_search "logo"
++      @user.filters.create! tags: [ tags(:web) ], boards: [ card.board ], creators: [ @user ], closers: [ @user ]
++      @account.exports.create! user: @user
++      @account.imports.create! identity: @user.identity, status: :completed
++
++      @account.materialize_storage
++      card.board.materialize_storage
++    end
++
++    def create_blob(filename)
++      ActiveStorage::Blob.create_and_upload! io: file_fixture("moon.jpg").open, filename: filename, content_type: "image/jpeg"
++    end
++
++    # Looks at the tables rather than the models so that new ones are covered from day one.
++    def rows_for(account)
++      connection = ApplicationRecord.connection
++
++      connection.tables.select { connection.column_exists?(it, :account_id) }.index_with do |table|
++        Class.new(ApplicationRecord) { self.table_name = table }.where(account_id: account.id).count
++      end.reject { |_, count| count.zero? }
++    end
++
++    # Tables with account data but no account_id. Only the account being incinerated has any.
++    def rows_without_account
++      tables = %w[ storage_totals filters_tags boards_filters assignees_filters assigners_filters closers_filters creators_filters ]
++      tables << "search_records_fts" if ApplicationRecord.connection.table_exists?("search_records_fts")
++
++      tables.index_with { ApplicationRecord.connection.select_value("SELECT COUNT(*) FROM #{it}") }.reject { |_, count| count.zero? }
++    end
++end
+diff --git a/test/models/storage/entry_test.rb b/test/models/storage/entry_test.rb
+index b0c08c3..5134fe2 100644
+--- a/test/models/storage/entry_test.rb
++++ b/test/models/storage/entry_test.rb
+@@ -126,6 +126,14 @@ class Storage::EntryTest < ActiveSupport::TestCase
+     end
+   end
+ 
++  test "record skips entirely when account was destroyed through another instance" do
++    Account.find(@account.id).destroy
++
++    assert_no_difference "Storage::Entry.count" do
++      assert_nil Storage::Entry.record(account: @account, delta: 1024, operation: "attach")
++    end
++  end
++
+   test "record does not enqueue board job when board is destroyed" do
+     @board.destroy
+ 

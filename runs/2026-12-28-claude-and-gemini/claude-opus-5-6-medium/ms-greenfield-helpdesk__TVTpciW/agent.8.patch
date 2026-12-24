@@ -1,0 +1,486 @@
+diff --git a/README.md b/README.md
+index a2530ed..a3dbf04 100644
+--- a/README.md
++++ b/README.md
+@@ -199,12 +199,45 @@ merged into it still point to it, so follow `merged_into_id` until it's null.
+ 
+ #### Lists
+ 
+-Lists take `page` (default 1) and `per_page` (default 25, at most 100), and return
++By default, lists take `page` (default 1) and `per_page` (default 25, at most 100), and return
+ `count`, `page`, `per_page`, `next_page` and `previous_page` alongside the
+ records. The latter two are page numbers, or null. Requests and tickets are sorted
+ by latest activity (`updated_at`), comments from oldest to newest, and everything else by ID.
+ Invalid filter values are a `validation_failed`; empty ones are ignored.
+ 
++Page numbers get slower the further you go, and shift as records come and go. For
++long lists, use cursors instead, by sending `page` as an object. Every list
++supports both, with the same filters and order:
++
++```http
++GET /api/v1/tickets?page[size]=25&status=open
++```
++
++```json
++{
++  "tickets": [],
++  "meta": {"has_more": false, "after_cursor": null, "before_cursor": null},
++  "links": {"next": null, "prev": null}
++}
++```
++
++- `page[size]` is 25 by default and at most 100.
++- `links.next` and `links.prev` are the full URLs of the pages around this one,
++  filters included, or null if there is nothing there.
++- `meta.after_cursor` and `meta.before_cursor` belong to the page's last and first
++  record. Send one as `page[after]` or `page[before]`, not both, to get what comes
++  after or before it. Repeat the filters and the size. Records are in the list's
++  order either way.
++- `meta.has_more` tells whether there is more in the direction you're going:
++  before the page with `page[before]`, and after it otherwise.
++- There is no `count`, since counting takes longer the longer the list is.
++
++Cursors are opaque and don't expire. They mark a place in the list, so they still
++work when the record they came from changes or is deleted. A cursor that is invalid
++or from another list is a `validation_failed`. Requests and tickets move to the top
++when there is activity, so those that do so while you go on to older ones won't
++come up there; find them with `page[before]` and the first page's `before_cursor`.
++
+ Filters can be combined, and tickets must match all of them:
+ 
+ ```http
+diff --git a/app/controllers/concerns/pagination.rb b/app/controllers/concerns/pagination.rb
+index 925c437..6acc13b 100644
+--- a/app/controllers/concerns/pagination.rb
++++ b/app/controllers/concerns/pagination.rb
+@@ -3,11 +3,20 @@ module Pagination
+   MAX_PER_PAGE = 100
+ 
+   private
+-    # Renders a page of records, each serialized by the block. Unusable page
+-    # parameters fall back to the defaults.
++    # Renders a page of records, each serialized by the block. Clients choose
++    # between page numbers (page=2) and cursors (page[size]=25). Unusable page
++    # numbers and sizes fall back to the defaults.
+     def render_page(name, records, &serialize)
+-      page = positive_param(:page) || 1
+-      per_page = [ positive_param(:per_page) || DEFAULT_PER_PAGE, MAX_PER_PAGE ].min
++      if params[:page].is_a?(ActionController::Parameters)
++        render_cursor_page(name, records, &serialize)
++      else
++        render_numbered_page(name, records, &serialize)
++      end
++    end
++
++    def render_numbered_page(name, records, &serialize)
++      page = positive_integer(params[:page]) || 1
++      per_page = page_size(params[:per_page])
+       count = records.count
+       last_page = [ count.ceildiv(per_page), 1 ].max
+       # Not querying past the end also avoids offsets too large for PostgreSQL.
+@@ -21,7 +30,37 @@ module Pagination
+       }
+     end
+ 
+-    def positive_param(key)
+-      params[key].to_s[/\A\d+\z/]&.to_i.then { it if it&.positive? }
++    # Doesn't count the records, as that takes longer the more there are.
++    def render_cursor_page(name, records, &serialize)
++      size = page_size(params[:page][:size])
++      after, before = params[:page].values_at(:after, :before).map(&:presence)
++      return render_invalid("page.before": [ "can't be combined with page[after]" ]) if after && before
++
++      page = CursorPage.new(records, name:, size:, after:, before:)
++
++      render json: {
++        name => page.rows.map(&serialize),
++        meta: { has_more: page.more?, after_cursor: page.last_cursor, before_cursor: page.first_cursor },
++        links: {
++          next: page.next_cursor&.then { page_url(size:, after: it) },
++          prev: page.previous_cursor&.then { page_url(size:, before: it) }
++        }
++      }
++    rescue CursorPage::InvalidCursor
++      # Starting over instead could keep clients going in circles.
++      render_invalid "page.#{after ? "after" : "before"}": [ "is not a cursor of this list" ]
++    end
++
++    # The current address, including filters, but for another page.
++    def page_url(**page)
++      "#{request.base_url}#{request.path}?#{request.query_parameters.merge("page" => page).to_query}"
++    end
++
++    def page_size(value)
++      [ positive_integer(value) || DEFAULT_PER_PAGE, MAX_PER_PAGE ].min
++    end
++
++    def positive_integer(value)
++      value.to_s[/\A\d+\z/]&.to_i.then { it if it&.positive? }
+     end
+ end
+diff --git a/app/models/cursor_page.rb b/app/models/cursor_page.rb
+new file mode 100644
+index 0000000..cd5252f
+--- /dev/null
++++ b/app/models/cursor_page.rb
+@@ -0,0 +1,112 @@
++# A page of records next to a cursor, or the first page without one. However deep
++# it is, the database can go straight to it, given an index on the sort columns.
++#
++# The records must be ordered by dates and IDs only, all in the same direction,
++# and end with the ID so that no two are in the same place.
++#
++# A cursor holds the place in the list (the values sorted by), not a reference to
++# a record. So it remains valid when that record is deleted, or moves elsewhere.
++class CursorPage
++  class InvalidCursor < StandardError; end
++
++  MAX_VALUE = 2**63 - 1
++
++  # The name of the list is part of its cursors, to refuse those of other lists.
++  # At most one of after and before may be given.
++  def initialize(records, name:, size:, after: nil, before: nil)
++    @records, @name, @size = records, name.to_s, size
++    @columns = records.order_values.map { it.expr.name.to_s }
++    @descending = records.order_values.first.descending?
++    @backwards = before.present?
++    @start = decode(before || after) if before || after
++  end
++
++  # Always in the order of the list, whichever way we are going.
++  def rows
++    @rows ||= backwards? ? found.first(size).reverse : found.first(size)
++  end
++
++  # Whether there are more in the direction we are going.
++  def more?
++    found.size > size
++  end
++
++  def first_cursor
++    encode(position(rows.first)) if rows.any?
++  end
++
++  def last_cursor
++    encode(position(rows.last)) if rows.any?
++  end
++
++  # The cursor that the next page comes after, or nil if there is none.
++  def next_cursor
++    backwards? ? cursor_back : (last_cursor if more?)
++  end
++
++  # The cursor that the previous page comes before, or nil if there is none.
++  def previous_cursor
++    backwards? ? (first_cursor if more?) : cursor_back
++  end
++
++  private
++    attr_reader :records, :name, :size, :columns, :start
++
++    def backwards? = @backwards
++    def descending? = @descending
++
++    # One more than fits, to know whether there are more.
++    def found
++      @found ||= beyond(start, backwards: backwards?).limit(size + 1).to_a
++    end
++
++    # Leads to where we came from, if anything is still there.
++    def cursor_back
++      return unless start
++
++      edge = rows.any? ? position(backwards? ? rows.last : rows.first) : just_beyond_start
++      encode(edge) if beyond(edge, backwards: !backwards?).except(:includes).limit(1).pick(:id)
++    end
++
++    # When nothing is left on this page, going back must include what is at the
++    # start itself, which cursors otherwise exclude.
++    def just_beyond_start
++      *dates, id = start
++      [ *dates, (id + (backwards? == descending? ? 1 : -1)).clamp(0, MAX_VALUE) ]
++    end
++
++    # The records on one side of a position, nearest first.
++    def beyond(position, backwards:)
++      scope = backwards ? records.reverse_order : records
++      return scope unless position
++
++      table, connection = records.klass.quoted_table_name, records.klass.connection
++      names = columns.map { "#{table}.#{connection.quote_column_name(it)}" }.join(", ")
++      values = columns.zip(position).map { |column, value| date?(column) ? Time.at(0, value, :usec).utc : value }
++      # Comparing them as a row is what lets PostgreSQL seek in the index.
++      scope.where("(#{names}) #{backwards == descending? ? ">" : "<"} (?)", values)
++    end
++
++    # Dates count microseconds, as precisely as they are stored.
++    def position(record)
++      columns.map { |column| date?(column) ? (record[column].to_r * 1_000_000).to_i : record[column] }
++    end
++
++    def date?(column)
++      records.klass.type_for_attribute(column).type == :datetime
++    end
++
++    def encode(position)
++      Base64.urlsafe_encode64([ name, *position ].join(":"), padding: false)
++    end
++
++    def decode(cursor)
++      raise InvalidCursor unless cursor.is_a?(String)
++
++      list, *position = Base64.urlsafe_decode64(cursor).split(":", -1)
++      valid = list == name && position.size == columns.size && position.all? { it.match?(/\A\d{1,19}\z/) && it.to_i <= MAX_VALUE }
++      valid ? position.map(&:to_i) : raise(InvalidCursor)
++    rescue ArgumentError
++      raise InvalidCursor
++    end
++end
+diff --git a/db/migrate/20261223000010_add_indexes_for_cursor_pagination.rb b/db/migrate/20261223000010_add_indexes_for_cursor_pagination.rb
+new file mode 100644
+index 0000000..1e69659
+--- /dev/null
++++ b/db/migrate/20261223000010_add_indexes_for_cursor_pagination.rb
+@@ -0,0 +1,16 @@
++# Lets the lists that lacked one, and the most used filters, seek to a cursor.
++class AddIndexesForCursorPagination < ActiveRecord::Migration[8.1]
++  # Keeps the tables writable meanwhile, as they may be large.
++  disable_ddl_transaction!
++
++  def change
++    add_index :users, [ :account_id, :id ], algorithm: :concurrently
++    add_index :tickets, [ :account_id, :status, :updated_at, :id ], algorithm: :concurrently
++
++    # These also do what the ones they replace did.
++    add_index :tickets, [ :assignee_id, :updated_at, :id ], algorithm: :concurrently
++    add_index :tickets, [ :group_id, :updated_at, :id ], algorithm: :concurrently
++    remove_index :tickets, :assignee_id, algorithm: :concurrently
++    remove_index :tickets, :group_id, algorithm: :concurrently
++  end
++end
+diff --git a/db/schema.rb b/db/schema.rb
+index f1f7762..96b2174 100644
+--- a/db/schema.rb
++++ b/db/schema.rb
+@@ -10,7 +10,7 @@
+ #
+ # It's strongly recommended that you check this file into your version control system.
+ 
+-ActiveRecord::Schema[8.1].define(version: 2026_12_23_000009) do
++ActiveRecord::Schema[8.1].define(version: 2026_12_23_000010) do
+   # These are extensions that must be enabled in order to support this database
+   enable_extension "pg_catalog.plpgsql"
+ 
+@@ -141,9 +141,10 @@ ActiveRecord::Schema[8.1].define(version: 2026_12_23_000009) do
+     t.string "reply_token", default: -> { "replace((gen_random_uuid())::text, '-'::text, ''::text)" }, null: false
+     t.bigint "group_id"
+     t.bigint "merged_into_id"
++    t.index ["account_id", "status", "updated_at", "id"], name: "index_tickets_on_account_id_and_status_and_updated_at_and_id"
+     t.index ["account_id", "updated_at", "id"], name: "index_tickets_on_account_id_and_updated_at_and_id"
+-    t.index ["assignee_id"], name: "index_tickets_on_assignee_id"
+-    t.index ["group_id"], name: "index_tickets_on_group_id"
++    t.index ["assignee_id", "updated_at", "id"], name: "index_tickets_on_assignee_id_and_updated_at_and_id"
++    t.index ["group_id", "updated_at", "id"], name: "index_tickets_on_group_id_and_updated_at_and_id"
+     t.index ["merged_into_id"], name: "index_tickets_on_merged_into_id"
+     t.index ["reply_token"], name: "index_tickets_on_reply_token", unique: true
+     t.index ["requester_id", "customer_updated_at", "id"], name: "index_tickets_on_requester_id_and_customer_updated_at_and_id"
+@@ -163,6 +164,7 @@ ActiveRecord::Schema[8.1].define(version: 2026_12_23_000009) do
+     t.datetime "updated_at", null: false
+     t.boolean "suspended", default: false, null: false
+     t.index ["account_id", "email"], name: "index_users_on_account_id_and_email", unique: true
++    t.index ["account_id", "id"], name: "index_users_on_account_id_and_id"
+     t.index ["account_id"], name: "index_users_on_account_id_owner", unique: true, where: "owner"
+   end
+ 
+diff --git a/test/integration/cursor_pagination_test.rb b/test/integration/cursor_pagination_test.rb
+new file mode 100644
+index 0000000..35d5a15
+--- /dev/null
++++ b/test/integration/cursor_pagination_test.rb
+@@ -0,0 +1,186 @@
++require "test_helper"
++
++class CursorPaginationTest < ActionDispatch::IntegrationTest
++  setup do
++    @account = create_account
++    @customer = create_customer(@account)
++    @staff_token = sign_in
++    @customer_token = sign_in(email: @customer.email)
++  end
++
++  test "an empty list has no navigation" do
++    assert_equal({ "tickets" => [], "meta" => { "has_more" => false, "after_cursor" => nil, "before_cursor" => nil }, "links" => { "next" => nil, "prev" => nil } },
++      list("/tickets?page[size]=25&status=open"))
++  end
++
++  test "every list can be followed to its end and back" do
++    # All but one at the same time, so that only IDs tell them apart.
++    freeze_time
++    tickets = 5.times.map { create_ticket(@customer) }
++    tickets.first.update_columns(updated_at: Time.current + 0.000001r, customer_updated_at: Time.current - 0.000001r)
++    4.times { |i| tickets.first.comments.create!(author: @account.owner, body: "Note", public: i != 2) }
++    4.times do |i|
++      user = create_user(@account, email: "agent#{i}@acme.test", role: :agent)
++      group = @account.groups.create!(name: "Group")
++      GroupMembership.new(account: @account, group:, user:).add
++      Invitation.new(account: @account, email: "new#{i}@acme.test", role: :agent).send_out
++    end
++
++    { "/tickets" => 5, "/tickets/#{tickets.first.id}/comments" => 5, "/users" => 6, "/staff" => 5, "/groups" => 4,
++      "/group_memberships" => 4, "/invitations" => 4, "/requests" => 5, "/requests/#{tickets.first.id}/comments" => 4 }.each do |path, count|
++      token = path.start_with?("/requests") ? @customer_token : @staff_token
++      name = path[/\w+\z/]
++      expected = list(path, token:)[name]
++      assert_equal count, expected.size, path
++
++      pages = follow("#{path}?page[size]=2", "next", token:)
++      assert_equal expected, pages.flat_map { it[name] }, path
++      assert_equal [ *[ true ] * (pages.size - 1), false ], pages.map { it["meta"]["has_more"] }
++      assert_nil pages.first["links"]["prev"]
++
++      back = follow(pages.last["links"]["prev"], "prev", token:)
++      assert_equal expected, back.reverse.flat_map { it[name] } + pages.last[name], path
++      assert_equal [ *[ true ] * (back.size - 1), false ], back.map { it["meta"]["has_more"] }
++      assert back.all? { it["links"]["next"] }
++    end
++  end
++
++  test "cursors and links are equivalent, and links keep filters" do
++    tickets = 5.times.map { |i| travel_to(i.minutes.from_now) { create_ticket(@customer, subject: "a&b é") } }.reverse
++    tickets.second.update_columns(status: "pending")
++    query = { status: "open", q: "a&b é" }.to_query
++
++    first = list("/tickets?#{query}&page[size]=2")
++    assert_equal tickets.values_at(0, 2).map(&:id), ids(first)
++    second = list("/tickets?#{query}&page[size]=2&page[after]=#{first["meta"]["after_cursor"]}")
++    assert_equal tickets.values_at(3, 4).map(&:id), ids(second)
++    assert_equal second, list(first["links"]["next"])
++    assert_equal ids(first), ids(list("/tickets?#{query}&page[size]=2&page[before]=#{second["meta"]["before_cursor"]}"))
++    assert_equal ids(first), ids(list(second["links"]["prev"]))
++  end
++
++  test "going on is unaffected by tickets that move or are new" do
++    tickets = 6.times.map { |i| travel_to(i.minutes.from_now) { create_ticket(@customer) } }.reverse.map(&:id)
++    travel 1.hour
++    first = list("/tickets?page[size]=2")
++    # The last one on the page is where the cursor came from.
++    api(:patch, "/tickets/#{tickets.second}", { ticket: { status: "solved" } }, token: @staff_token)
++    travel 1.minute
++    added = create_ticket(@customer).id
++
++    second = list(first["links"]["next"])
++    assert_equal tickets[2, 2], ids(second)
++    back = list(second["links"]["prev"])
++    assert_equal [ tickets.second, tickets.first ], ids(back)
++    assert_equal [ true, [ added ] ], [ back["meta"]["has_more"], ids(list(back["links"]["prev"])) ]
++    # What came up since can be found from the first page, too.
++    assert_equal [ added, tickets.second ], ids(list("/tickets?page[size]=2&page[before]=#{first["meta"]["before_cursor"]}"))
++  end
++
++  test "going on is unaffected by deleted records" do
++    groups = 5.times.map { @account.groups.create!(name: "Group") }
++    first = list("/groups?page[size]=2")
++    groups.second.remove
++    second = list(first["links"]["next"])
++    assert_equal groups[2, 2].map(&:id), ids(second)
++
++    groups.first.remove
++    assert_nil list(first["links"]["next"])["links"]["prev"]
++    assert_equal [ [], { "has_more" => false, "after_cursor" => nil, "before_cursor" => nil } ], list(second["links"]["prev"]).values_at("groups", "meta")
++  end
++
++  test "a page that became empty leads back" do
++    groups = 4.times.map { @account.groups.create!(name: "Group") }
++    first = list("/groups?page[size]=2")
++    second = list(first["links"]["next"])
++
++    groups.last(2).each(&:remove)
++    empty = list(first["links"]["next"])
++    assert_equal [ [], nil ], [ ids(empty), empty["links"]["next"] ]
++    assert_equal groups.first(2).map(&:id), ids(list(empty["links"]["prev"]))
++
++    added = @account.groups.create!(name: "Group")
++    groups.first(2).each(&:remove)
++    empty = list(second["links"]["prev"])
++    assert_equal [ [], nil ], [ ids(empty), empty["links"]["prev"] ]
++    assert_equal [ added.id ], ids(list(empty["links"]["next"]))
++
++    # The same for a list in descending order.
++    tickets = 2.times.map { create_ticket(@customer).id }.reverse
++    empty = list("/tickets?page[after]=#{list("/tickets?page[size]=2")["meta"]["after_cursor"]}")
++    assert_equal tickets, ids(list(empty["links"]["prev"]))
++    empty = list("/tickets?page[before]=#{list("/tickets?page[size]=2")["meta"]["before_cursor"]}")
++    assert_equal tickets, ids(list(empty["links"]["next"]))
++  end
++
++  test "customers' pages don't reveal private activity" do
++    tickets = 3.times.map { |i| travel_to(i.minutes.from_now) { create_ticket(@customer) } }
++    before = list("/requests?page[size]=2", token: @customer_token)
++    travel 1.hour
++    api(:patch, "/tickets/#{tickets.first.id}", { ticket: { comment: { body: "Fraud?", public: false } } }, token: @staff_token)
++
++    assert_equal before, list("/requests?page[size]=2", token: @customer_token)
++    comments = list("/requests/#{tickets.first.id}/comments?page[size]=1", token: @customer_token)
++    assert_equal [ false, nil ], [ comments["meta"]["has_more"], comments["links"]["next"] ]
++  end
++
++  test "rejects invalid cursors" do
++    2.times { create_ticket(@customer) }
++    cursor = list("/tickets?page[size]=1")["meta"]["after_cursor"]
++    encode = ->(text) { Base64.urlsafe_encode64(text, padding: false) }
++
++    [ "x", "%C3%A9", "#{cursor}!", encode.("tickets"), encode.("tickets:1"), encode.("tickets:1:2:3"), encode.("tickets:-1:1"),
++      encode.("tickets:1:#{2**63}"), encode.("tickets:#{2**63}:1"), encode.("tickets:1:1\n"), encode.("\xFF:1:1") ].each do |invalid|
++      assert_invalid "/tickets?page[after]=#{invalid}", "page.after"
++      assert_invalid "/tickets?page[before]=#{invalid}", "page.before"
++    end
++    assert_invalid "/tickets?page[after][]=#{cursor}", "page.after"
++    assert_invalid "/tickets?page[before][a]=#{cursor}", "page.before"
++    assert_invalid "/tickets?page[after]=#{cursor}&page[before]=#{cursor}", "page.before"
++    assert_invalid "/users?page[after]=#{cursor}", "page.after"
++    assert_invalid "/requests?page[after]=#{cursor}", "page.after", token: @customer_token
++    assert_invalid "/tickets?page[size]=1&status=x", "status"
++
++    max = encode.("tickets:#{2**63 - 1}:#{2**63 - 1}")
++    assert_equal 2, ids(list("/tickets?page[after]=#{max}")).size
++    assert_empty ids(list("/tickets?page[before]=#{max}"))
++    assert_equal 2, ids(list("/tickets?page[before]=#{encode.("tickets:0:0")}")).size
++  end
++
++  test "unusable sizes and empty cursors fall back" do
++    26.times { @account.groups.create!(name: "Group") }
++    [ "page[size]=0", "page[size]=x", "page[size][]=1", "page[after]=", "page[before]=&page[size]=" ].each do |query|
++      assert_equal 25, ids(list("/groups?#{query}")).size, query
++    end
++    page = list("/groups?page[size]=1000")
++    assert_equal 26, ids(page).size
++    75.times { @account.groups.create!(name: "Group") }
++    assert_includes list("/groups?page[size]=1000")["links"]["next"], "page%5Bsize%5D=100"
++  end
++
++  private
++    # Accepts links, too.
++    def list(path, token: @staff_token)
++      api(:get, path.delete_prefix("http://www.example.com/api/v1"), token:).tap { assert_response :ok, path }
++    end
++
++    def ids(page)
++      page.values.first.pluck("id")
++    end
++
++    def follow(path, link, token:)
++      pages = []
++      while path
++        pages << list(path, token:)
++        path = pages.last["links"][link]
++        flunk "never ends" if pages.size > 20
++      end
++      pages
++    end
++
++    def assert_invalid(path, field, token: @staff_token)
++      body = api(:get, path, token:)
++      assert_error :unprocessable_content, "validation_failed"
++      assert_equal [ field ], body.dig("error", "fields").keys, path
++    end
++end
