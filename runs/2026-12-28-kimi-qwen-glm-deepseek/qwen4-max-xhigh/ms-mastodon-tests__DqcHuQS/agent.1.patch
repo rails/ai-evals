@@ -1,0 +1,225 @@
+diff --git a/docs/spec-suite-performance.md b/docs/spec-suite-performance.md
+new file mode 100644
+index 0000000..b019ddc
+--- /dev/null
++++ b/docs/spec-suite-performance.md
+@@ -0,0 +1,175 @@
++# Spec suite performance
++
++Notes and measurements from profiling/optimizing the RSpec suite. The goal is to
++bring the combined run time of `spec/models` + `spec/requests` down to at least
++half of the original, without changing what examples assert and without touching
++app runtime behavior. System specs and streaming specs are excluded (not run by
++default).
++
++Work is done in phases: **models first, then requests**. Fabricators/factories are
++intentionally left untouched for now (a later phase).
++
++## Environment / how to run
++
++- Ruby 4.0, Rails 8.1, PostgreSQL 17 + Redis running locally. `RAILS_ENV=test`.
++- Test DB `mastodon_test` is already migrated (`ActiveRecord::Migration.maintain_test_schema!`).
++- Only run a single directory at a time, e.g. `bundle exec rspec spec/models`.
++  Do NOT run the whole suite or several directories in one go (Bash tool timeout).
++- Use a fixed seed for comparable timings: `--seed 424242`. Order is random by default.
++
++## Profiling tooling (all already in the Gemfile)
++
++`test-prof`, `stackprof`, `ruby-prof` are present (`require: false`). Load test-prof
++for a run by requiring a tiny helper after RSpec is up:
++
++```ruby
++# /tmp/prof_helper.rb
++require 'test_prof'
++```
++
++```bash
++# Slowest examples/groups (built in):
++bundle exec rspec spec/models --profile 100 --seed 424242
++
++# Where setup time goes (before hooks vs let vs example body):
++RD_PROF=1 RD_PROF_TOP=20 bundle exec rspec -r /tmp/prof_helper.rb spec/models
++
++# Time spent in SQL (ActiveSupport notifications):
++EVENT_PROF=sql.active_record EVENT_PROF_TOP=20 bundle exec rspec -r /tmp/prof_helper.rb spec/models
++
++# Fabrication counts/time (works with Fabrication, not just FactoryBot):
++FPROF=1 bundle exec rspec -r /tmp/prof_helper.rb spec/models
++
++# Wall-clock sampling profile of the whole run:
++TEST_STACK_PROF=1 TEST_STACK_PROF_MODE=wall bundle exec rspec -r /tmp/prof_helper.rb spec/models
++# -> tmp/test_prof/stack-prof-report-wall-raw-total.dump
++bundle exec stackprof --text --limit 200 tmp/test_prof/stack-prof-report-wall-raw-total.dump
++bundle exec stackprof --method='Some#method' tmp/test_prof/stack-prof-report-wall-raw-total.dump
++```
++
++To attribute samples to app/spec frames, parse the JSON dump (`frames` + `raw`)
++and sum sample counts per frame id, filtering `file` under `/app/app/` or `/app/spec/`.
++
++## Baseline (before any changes)
++
++`bundle exec rspec spec/models --seed 424242`:
++
++- **~120 s** wall ("Finished in 2 minutes 0 seconds"), **1795 examples, 0 failures**.
++- `spec/requests` not yet measured (next phase). 263 request spec files vs 152 model files.
++
++Key profiling findings at baseline:
++
++- **Setup dominates**: RSpecDissect reported ~95 s of ~116 s in `before` hooks + `let`.
++- **SQL is NOT the bottleneck**: EventProf `sql.active_record` only ~15 s (~13%).
++- **Fabrication is most of setup**: FactoryProf ~104 s total; `status`, `account`,
++  `bookmark` are the big ones.
++- Two shared, suite-wide problems accounted for the majority of the waste (below).
++
++## Root causes found & fixes applied (models phase)
++
++### 1. Global `verbose_query_logs` leak — biggest win (~34% of wall time)
++
++`spec/models/concerns/status/fetch_replies_concern_spec.rb` had a bare
++`ActiveRecord.verbose_query_logs = true` at the top of the `describe` block. That
++runs at file-load time and is a **global** setting, so it leaked into *every* spec
++loaded afterwards. With it on, every SQL query triggers
++`ActiveRecord::LogSubscriber#log_query_source` -> backtrace cleaning
++(`Thread.each_caller_location` + `BacktraceCleaner#clean_frame` + `String#sub`),
++which stackprof showed as ~34% of total wall time.
++
++**Fix:** removed the stray line (it was a debugging leftover; no assertion depends
++on it). If query-source logging is ever wanted for a group, scope it in an
++`around` hook that restores the previous value — never set it at file/group body
++level.
++
++### 2. Inline webhook serialization on every record create (~26% of wall time)
++
++`Sidekiq.testing!(:inline)` (set per-example in `rails_helper`) means
++`TriggerWebhookWorker.perform_async` — fired by `after_create_commit` /
++`after_update_commit` on Account, Status, Report, User — runs **inline**.
++`WebhookService#call` serializes the record through ActiveModelSerializers
++**before** checking whether any enabled webhook matches the event. In specs there
++are almost never webhooks, so this is pure waste on every account/status/report
++create. stackprof: `TriggerWebhookWorker#perform` ~26%, AMS `serializable_hash` ~22%.
++
++**Fix (setup-level, in `spec/rails_helper.rb`):** a global `config.before` no-ops
++`TriggerWebhookWorker.perform_async`. Safe because:
++- The only specs asserting on webhook triggering (`spec/models/user_spec.rb`,
++  `spec/models/user/confirmation_spec.rb`) already stub the worker themselves and
++  use `have_received`, which still works.
++- `WebhookService` / `Webhooks::DeliveryWorker` specs call the service/worker
++  directly, not via `perform_async`.
++- Opt back in for real execution with
++  `allow(TriggerWebhookWorker).to receive(:perform_async).and_call_original`.
++
++This is a spec-config change only; no app code changed.
++
++### 3. Minor: disable SQL log colorization
++
++`ActiveSupport::LogSubscriber.colorize_logging = false` in `rails_helper`.
++Removes per-query ANSI color regex/wrapping; logs go to `log/test.log` where color
++codes are just noise. Small but free.
++
++## Result (models phase)
++
++`bundle exec rspec spec/models --seed 424242`:
++
++| Stage | Time | Examples |
++| --- | --- | --- |
++| Baseline | ~120 s | 1795, 0 failures |
++| After fix #1 | ~66 s | 1795, 0 failures |
++| After fix #2 | ~48 s | 1795, 0 failures |
++| After fix #3 | **~43.5 s** | 1795, 0 failures |
++
++**~64% faster (~2.8x)** for `spec/models`. Verified with a second seed (987654):
++~44 s, 0 failures. Also re-ran the webhook-related service/worker/request specs to
++confirm the global stub breaks nothing (all pass).
++
++Files changed:
++- `spec/models/concerns/status/fetch_replies_concern_spec.rb` (removed leak)
++- `spec/rails_helper.rb` (webhook stub + colorize off)
++
++## Remaining hotspots (after fixes) — candidates for later
++
++These are mostly inherent fabrication/example work, not shared config waste:
++
++- `status_fabricator` `after_create` -> `Fabricate(:bookmark)` builds another
++  account+user per status (~19% of wall). **Fabricator change — deferred.**
++- User approval/validation chain on create (`set_approved`, `requires_approval?`,
++  `UsernameBlock.matches?`, `EmailDomainBlock`, `Setting` reads) ~15%.
++- BCrypt ~5% (test `stretches` already 1, so little room).
++- GC ~10%.
++- `media_attachment` ffmpeg/vips metadata extraction (example-specific, asserted).
++- Per-example fixed overhead ~1.75 ms (measured with 200 empty examples): includes
++  transactional fixtures, `Rails.cache.clear`, `redis.del(redis.keys)`, stubs.
++  Small (~3 s over the suite); not worth the isolation risk to trim.
++
++Structural option for later (touches shared setup, allowed but riskier):
++`test-prof` `let_it_be` / `before_all` for read-only records fabricated identically
++in every example of a group (e.g. TagFeed, PublicFeed, AccountStatusesCleanupPolicy).
++Must preserve isolation; only use where records are not mutated across examples.
++
++## Plan / notes for the requests phase
++
++- The global fixes above already apply to requests (webhook stub, colorize). The
++  `verbose_query_logs` leak was models-only.
++- Measure a fresh `spec/requests` baseline with the same seed/tools before changing
++  anything; record it here.
++- Expect extra overhead vs models: full middleware stack, Devise `sign_in`
++  (SessionActivation create/deactivate), per-example `host!`/`https!`, response
++  (de)serialization, route reloading.
++- Look for shared per-example setup (users/accounts/tokens fabricated via `let!`)
++  and for any other global-state leaks at file/group body level.
++- Keep example assertions identical; prefer config/setup-level changes.
++
++## Gotchas to remember
++
++- **Never set global flags at spec file/group body level** (`ActiveRecord.*`,
++  `Chewy.strategy`, `Sidekiq.testing!`, `Rails.application.config`, etc.). They run
++  at load time and leak across the whole suite. Use `before`/`around` hooks.
++- `Sidekiq.testing!(:inline)` runs `after_*_commit` workers synchronously during
++  fabrication — a hidden source of large per-example cost.
++- `after_commit` callbacks DO fire under transactional fixtures, so commit-triggered
++  workers run in model/request specs.
++- SQL query count matchers (`execute_queries` in `spec/support/matchers/sql_queries.rb`)
++  mean a global query cache would change asserted counts — don't enable one blindly.
+diff --git a/spec/models/concerns/status/fetch_replies_concern_spec.rb b/spec/models/concerns/status/fetch_replies_concern_spec.rb
+index e9c81d4..b42a6dc 100644
+--- a/spec/models/concerns/status/fetch_replies_concern_spec.rb
++++ b/spec/models/concerns/status/fetch_replies_concern_spec.rb
+@@ -3,8 +3,6 @@
+ require 'rails_helper'
+ 
+ RSpec.describe Status::FetchRepliesConcern do
+-  ActiveRecord.verbose_query_logs = true
+-
+   let!(:alice)  { Fabricate(:account, username: 'alice') }
+   let!(:bob)    { Fabricate(:account, username: 'bob', domain: 'other.com') }
+ 
+diff --git a/spec/rails_helper.rb b/spec/rails_helper.rb
+index a91461b..5d82958 100644
+--- a/spec/rails_helper.rb
++++ b/spec/rails_helper.rb
+@@ -28,6 +28,10 @@ WebMock.disable_net_connect!(
+ )
+ Sidekiq.default_configuration.logger = nil
+ 
++# SQL logs are written to log/test.log; ANSI color codes only add per-query
++# formatting overhead and noise in the log file.
++ActiveSupport::LogSubscriber.colorize_logging = false
++
+ DatabaseCleaner.strategy = [:deletion]
+ 
+ Devise::Test::ControllerHelpers.module_eval do
+@@ -109,6 +113,15 @@ RSpec.configure do |config|
+     Sidekiq.testing!(:inline)
+   end
+ 
++  # Creating accounts, statuses and reports triggers TriggerWebhookWorker,
++  # which runs inline and serializes the record even when no webhooks exist.
++  # Skip that work by default. Specs asserting on webhook triggering stub the
++  # worker themselves; specs needing real execution can opt back in with
++  # `allow(TriggerWebhookWorker).to receive(:perform_async).and_call_original`.
++  config.before do
++    allow(TriggerWebhookWorker).to receive(:perform_async)
++  end
++
+   config.before :each, type: :cli do
+     stub_reset_connection_pools
+   end

@@ -1,0 +1,641 @@
+diff --git a/app/jobs/webhook/delivery_job.rb b/app/jobs/webhook/delivery_job.rb
+new file mode 100644
+index 0000000..ad82cec
+--- /dev/null
++++ b/app/jobs/webhook/delivery_job.rb
+@@ -0,0 +1,7 @@
++class Webhook::DeliveryJob < ApplicationJob
++  discard_on ActiveJob::DeserializationError
++
++  def perform(delivery)
++    delivery.deliver
++  end
++end
+diff --git a/app/models/event.rb b/app/models/event.rb
+index 5c85165..04ebe8e 100644
+--- a/app/models/event.rb
++++ b/app/models/event.rb
+@@ -24,6 +24,7 @@ class Event < ApplicationRecord
+   }
+ 
+   after_create -> { eventable.event_was_created(self) }
++  after_create_commit :deliver_webhooks_later
+ 
+   delegate :card, to: :eventable
+ 
+@@ -35,6 +36,15 @@ class Event < ApplicationRecord
+     eventable
+   end
+ 
++  def deliver_webhooks_later
++    board.webhooks.active.find_each do |webhook|
++      if webhook.subscribed_to?(action)
++        delivery = webhook.deliveries.create_or_find_by!(event: self)
++        delivery.deliver_later if delivery.pending?
++      end
++    end
++  end
++
+   def description_for(user)
+     Event::Description.new(self, user)
+   end
+diff --git a/app/models/webhook.rb b/app/models/webhook.rb
+index 5ecb714..3830bdf 100644
+--- a/app/models/webhook.rb
++++ b/app/models/webhook.rb
+@@ -21,10 +21,13 @@ class Webhook < ApplicationRecord
+   has_secure_token :signing_secret
+ 
+   has_many :deliveries, dependent: :delete_all
++  has_one :delinquency_tracker, dependent: :delete
+ 
+   belongs_to :account, default: -> { board.account }
+   belongs_to :board
+ 
++  after_create :create_delinquency_tracker!
++
+   serialize :subscribed_actions, type: Array, coder: JSON
+ 
+   scope :ordered, -> { order(name: :asc, id: :desc) }
+@@ -37,13 +40,29 @@ class Webhook < ApplicationRecord
+   validate :validate_url
+ 
+   def activate
+-    update! active: true unless active?
++    transaction do
++      update! active: true unless active?
++      delinquency_tracker&.reset
++    end
+   end
+ 
+   def deactivate
+     update! active: false
+   end
+ 
++  def subscribed_to?(action)
++    subscribed_actions.include?(action.to_s)
++  end
++
++  def record_delivery(delivery)
++    tracker = delinquency_tracker || begin
++      create_delinquency_tracker!
++    rescue ActiveRecord::RecordNotUnique
++      reload_delinquency_tracker
++    end
++    tracker.record(delivery)
++  end
++
+   def for_basecamp?
+     url.match? BASECAMP_CAMPFIRE_WEBHOOK_URL_REGEX
+   end
+diff --git a/app/models/webhook/delinquency_tracker.rb b/app/models/webhook/delinquency_tracker.rb
+new file mode 100644
+index 0000000..3d0df60
+--- /dev/null
++++ b/app/models/webhook/delinquency_tracker.rb
+@@ -0,0 +1,38 @@
++class Webhook::DelinquencyTracker < ApplicationRecord
++  FAILURE_LIMIT = 10
++  FAILURE_WINDOW = 1.hour
++
++  belongs_to :account, default: -> { webhook.account }
++  belongs_to :webhook
++
++  def record(delivery)
++    if delivery.succeeded?
++      reset
++    elsif delivery.failed?
++      record_failure
++    end
++  end
++
++  def reset
++    with_lock do
++      update! consecutive_failures_count: 0, first_failure_at: nil
++    end
++  end
++
++  private
++    def record_failure
++      with_lock do
++        now = Time.current
++
++        if first_failure_at.blank? || first_failure_at <= now - FAILURE_WINDOW
++          self.consecutive_failures_count = 1
++          self.first_failure_at = now
++        else
++          self.consecutive_failures_count = consecutive_failures_count.to_i + 1
++        end
++
++        save!
++        webhook.deactivate if consecutive_failures_count >= FAILURE_LIMIT && webhook.active?
++      end
++    end
++end
+diff --git a/app/models/webhook/delivery.rb b/app/models/webhook/delivery.rb
+index 4ecfeb8..b611eb4 100644
+--- a/app/models/webhook/delivery.rb
++++ b/app/models/webhook/delivery.rb
+@@ -1,4 +1,21 @@
+ class Webhook::Delivery < ApplicationRecord
++  class DestinationUnreachable < StandardError; end
++
++  RETENTION_PERIOD = 1.week
++  USER_AGENT = "fizzy/1.0.0 Webhook"
++  HTTP_TIMEOUT = 10.seconds
++  DELIVERY_ERRORS = [
++    DestinationUnreachable,
++    Net::ProtocolError,
++    OpenSSL::SSL::SSLError,
++    Resolv::ResolvError,
++    SocketError,
++    SystemCallError,
++    Timeout::Error,
++    IOError,
++    URI::InvalidURIError
++  ].freeze
++
+   belongs_to :account, default: -> { webhook.account }
+   belongs_to :webhook
+   belongs_to :event
+@@ -9,6 +26,28 @@ class Webhook::Delivery < ApplicationRecord
+   enum :state, %w[ pending in_progress completed errored ].index_by(&:itself), default: :pending
+ 
+   scope :ordered, -> { order created_at: :desc, id: :desc }
++  scope :expired, -> { where(created_at: ...RETENTION_PERIOD.ago) }
++
++  def self.cleanup
++    expired.delete_all
++  end
++
++  def deliver_later
++    Webhook::DeliveryJob.perform_later(self)
++  end
++
++  def deliver
++    if claim
++      begin
++        record_request
++        update! state: :completed, response: response_details(post)
++      rescue *DELIVERY_ERRORS
++        update! state: :errored, response: { error: "destination_unreachable" }
++      ensure
++        webhook.record_delivery(self)
++      end
++    end
++  end
+ 
+   def sanitized_request
+     if headers = request&.dig("headers")&.except("X-Webhook-Signature")
+@@ -27,6 +66,92 @@ class Webhook::Delivery < ApplicationRecord
+   end
+ 
+   def succeeded?
+-    completed? && response[:error].blank? && response[:code].between?(200, 299)
++    completed? && response[:error].blank? && response[:code].to_i.between?(200, 299)
+   end
++
++  private
++    def claim
++      claimed = self.class.where(id: id, state: :pending).update_all(state: :in_progress, updated_at: Time.current) == 1
++      self.state = :in_progress if claimed
++      claimed
++    end
++
++    def record_request
++      @payload = build_payload
++      @request_headers = build_request_headers
++      update! request: { headers: @request_headers }
++    end
++
++    def build_payload
++      if webhook.for_slack?
++        { text: event_description }.to_json
++      elsif webhook.for_campfire?
++        { body: event_description }.to_json
++      elsif webhook.for_basecamp?
++        { content: render_event(:html).strip }.to_json
++      else
++        render_event(:json)
++      end
++    end
++
++    def event_description
++      CGI.unescapeHTML(event.description_for(nil).to_plain_text)
++    end
++
++    def render_event(format)
++      Current.with(user: nil) do
++        renderer.render(template: "webhooks/event", formats: [ format ], assigns: { event: event }, layout: false)
++      end
++    end
++
++    def renderer
++      url_options = Rails.application.routes.default_url_options.presence || Rails.application.config.action_mailer.default_url_options
++      renderer_options = { script_name: event.account.slug }
++      renderer_options[:http_host] = url_options[:host] if url_options[:host]
++      renderer_options[:https] = url_options[:protocol].to_s == "https" if url_options[:protocol]
++      renderer_options[:server_port] = url_options[:port] if url_options[:port]
++      ApplicationController.renderer.new(renderer_options)
++    end
++
++    def build_request_headers
++      {
++        "User-Agent" => USER_AGENT,
++        "Content-Type" => "application/json",
++        "X-Webhook-Timestamp" => event.created_at.utc.iso8601,
++        "X-Webhook-Signature" => OpenSSL::HMAC.hexdigest("SHA256", webhook.signing_secret, @payload)
++      }
++    end
++
++    def post
++      if ip_address = destination_ip
++        request = Net::HTTP::Post.new(uri.request_uri, @request_headers)
++        request.body = @payload
++        connection(ip_address).request(request)
++      else
++        raise DestinationUnreachable
++      end
++    end
++
++    def destination_ip
++      SsrfProtection.resolve_public_ip(uri.host) if uri.host.present?
++    end
++
++    def uri
++      @uri ||= URI.parse(webhook.url)
++    end
++
++    def connection(ip_address)
++      Net::HTTP.new(uri.host, uri.port).tap do |http|
++        http.ipaddr = ip_address
++        http.use_ssl = uri.scheme == "https"
++        http.open_timeout = HTTP_TIMEOUT
++        http.read_timeout = HTTP_TIMEOUT
++        http.write_timeout = HTTP_TIMEOUT
++        http.max_retries = 0
++      end
++    end
++
++    def response_details(response)
++      { code: response.code.to_i, headers: response.each_header.to_h }
++    end
+ end
+diff --git a/app/views/webhooks/_delivery.html.erb b/app/views/webhooks/_delivery.html.erb
+index 8dba2f4..775e14c 100644
+--- a/app/views/webhooks/_delivery.html.erb
++++ b/app/views/webhooks/_delivery.html.erb
+@@ -1,8 +1,18 @@
+-<%= tag.li id: dom_id(delivery), class: token_list(delivery.succeeded? && "delivery--succeeded") do %>
++<%= tag.li id: dom_id(delivery), class: token_list(delivery.succeeded? && "delivery--succeeded", delivery.failed? && "delivery--failed") do %>
+   <strong>
+     <%= delivery.state %>
++    <% if delivery.succeeded? %>
++      &middot; succeeded
++    <% elsif delivery.failed? %>
++      &middot; failed
++    <% end %>
+   </strong>
+   <div class="txt-subtle">
+     <%= time_tag delivery.created_at, time_ago_in_words(delivery.created_at) %>
++    <% if delivery.response_summary&.[](:code) %>
++      &middot; HTTP <%= delivery.response_summary[:code] %>
++    <% elsif delivery.response_summary&.[](:error) %>
++      &middot; <%= delivery.response_summary[:error].to_s.humanize %>
++    <% end %>
+   </div>
+ <% end %>
+diff --git a/db/migrate/20260709120100_add_unique_indexes_to_webhook_deliveries_and_trackers.rb b/db/migrate/20260709120100_add_unique_indexes_to_webhook_deliveries_and_trackers.rb
+new file mode 100644
+index 0000000..3ed3199
+--- /dev/null
++++ b/db/migrate/20260709120100_add_unique_indexes_to_webhook_deliveries_and_trackers.rb
+@@ -0,0 +1,8 @@
++class AddUniqueIndexesToWebhookDeliveriesAndTrackers < ActiveRecord::Migration[8.2]
++  def change
++    add_index :webhook_deliveries, [ :webhook_id, :event_id ], unique: true
++
++    remove_index :webhook_delinquency_trackers, :webhook_id
++    add_index :webhook_delinquency_trackers, :webhook_id, unique: true
++  end
++end
+diff --git a/db/schema.rb b/db/schema.rb
+index 58218ff..ac5bdd0 100644
+--- a/db/schema.rb
++++ b/db/schema.rb
+@@ -10,7 +10,7 @@
+ #
+ # It's strongly recommended that you check this file into your version control system.
+ 
+-ActiveRecord::Schema[8.2].define(version: 2026_07_09_120000) do
++ActiveRecord::Schema[8.2].define(version: 2026_07_09_120100) do
+   create_table "accesses", id: :uuid, charset: "utf8mb4", collation: "utf8mb4_0900_ai_ci", force: :cascade do |t|
+     t.datetime "accessed_at"
+     t.uuid "account_id", null: false
+@@ -826,7 +826,7 @@ ActiveRecord::Schema[8.2].define(version: 2026_07_09_120000) do
+     t.datetime "updated_at", null: false
+     t.uuid "webhook_id", null: false
+     t.index ["account_id"], name: "index_webhook_delinquency_trackers_on_account_id"
+-    t.index ["webhook_id"], name: "index_webhook_delinquency_trackers_on_webhook_id"
++    t.index ["webhook_id"], name: "index_webhook_delinquency_trackers_on_webhook_id", unique: true
+   end
+ 
+   create_table "webhook_deliveries", id: :uuid, charset: "utf8mb4", collation: "utf8mb4_0900_ai_ci", force: :cascade do |t|
+@@ -841,6 +841,7 @@ ActiveRecord::Schema[8.2].define(version: 2026_07_09_120000) do
+     t.index ["account_id"], name: "index_webhook_deliveries_on_account_id"
+     t.index ["created_at"], name: "index_webhook_deliveries_on_created_at"
+     t.index ["event_id"], name: "index_webhook_deliveries_on_event_id"
++    t.index ["webhook_id", "event_id"], name: "index_webhook_deliveries_on_webhook_id_and_event_id", unique: true
+     t.index ["webhook_id"], name: "index_webhook_deliveries_on_webhook_id"
+   end
+ 
+diff --git a/db/schema_sqlite.rb b/db/schema_sqlite.rb
+index 9e4f050..c57ceb0 100644
+--- a/db/schema_sqlite.rb
++++ b/db/schema_sqlite.rb
+@@ -10,7 +10,7 @@
+ #
+ # It's strongly recommended that you check this file into your version control system.
+ 
+-ActiveRecord::Schema[8.2].define(version: 2026_07_09_120000) do
++ActiveRecord::Schema[8.2].define(version: 2026_07_09_120100) do
+   create_table "accesses", id: :uuid, force: :cascade do |t|
+     t.datetime "accessed_at"
+     t.uuid "account_id", null: false
+@@ -599,7 +599,7 @@ ActiveRecord::Schema[8.2].define(version: 2026_07_09_120000) do
+     t.datetime "updated_at", null: false
+     t.uuid "webhook_id", null: false
+     t.index ["account_id"], name: "index_webhook_delinquency_trackers_on_account_id"
+-    t.index ["webhook_id"], name: "index_webhook_delinquency_trackers_on_webhook_id"
++    t.index ["webhook_id"], name: "index_webhook_delinquency_trackers_on_webhook_id", unique: true
+   end
+ 
+   create_table "webhook_deliveries", id: :uuid, force: :cascade do |t|
+@@ -614,6 +614,7 @@ ActiveRecord::Schema[8.2].define(version: 2026_07_09_120000) do
+     t.index ["account_id"], name: "index_webhook_deliveries_on_account_id"
+     t.index ["created_at"], name: "index_webhook_deliveries_on_created_at"
+     t.index ["event_id"], name: "index_webhook_deliveries_on_event_id"
++    t.index ["webhook_id", "event_id"], name: "index_webhook_deliveries_on_webhook_id_and_event_id", unique: true
+     t.index ["webhook_id"], name: "index_webhook_deliveries_on_webhook_id"
+   end
+ 
+diff --git a/docs/api/sections/webhooks.md b/docs/api/sections/webhooks.md
+index a4f48b5..a34b7a9 100644
+--- a/docs/api/sections/webhooks.md
++++ b/docs/api/sections/webhooks.md
+@@ -2,6 +2,10 @@
+ 
+ Webhooks notify another application when something happens on a board. Only account admins can list, view, create, update, delete, or reactivate webhooks.
+ 
++Each active, subscribed webhook receives one JSON `POST` for an event. A delivery is attempted only once, including when its background job runs more than once. Requests include a UTC `X-Webhook-Timestamp` and an `X-Webhook-Signature` containing the lowercase hex HMAC-SHA256 of the raw request body, using the webhook's signing secret. A 2xx response is successful; other HTTP responses and connection errors are failures.
++
++A successful delivery resets the receiver's failure count. Ten consecutive failures within one hour deactivate the webhook. Reactivating it resets the count. Delivery history is deleted after one week.
++
+ ## `GET /:account_slug/boards/:board_id/webhooks`
+ 
+ Returns a paginated list of webhooks for a board.
+diff --git a/test/controllers/webhooks_controller_test.rb b/test/controllers/webhooks_controller_test.rb
+index 674be64..c1ece7a 100644
+--- a/test/controllers/webhooks_controller_test.rb
++++ b/test/controllers/webhooks_controller_test.rb
+@@ -14,6 +14,8 @@ class WebhooksControllerTest < ActionDispatch::IntegrationTest
+     webhook = webhooks(:active)
+     get board_webhook_path(webhook.board, webhook)
+     assert_response :success
++    assert_match "HTTP 422", @response.body
++    assert_match "Destination unreachable", @response.body
+ 
+     webhook = webhooks(:inactive)
+     get board_webhook_path(webhook.board, webhook)
+diff --git a/test/models/event_test.rb b/test/models/event_test.rb
+index 3c50bd2..588f626 100644
+--- a/test/models/event_test.rb
++++ b/test/models/event_test.rb
+@@ -50,4 +50,54 @@ class EventTest < ActiveSupport::TestCase
+     assert_equal({ "old_title" => "", "new_title" => "" }, title_event.api_particulars)
+     assert_equal({ "column" => "" }, triage_event.api_particulars)
+   end
++
++  test "delivers an event to each active subscribed webhook exactly once" do
++    webhooks(:active).deactivate
++    webhook = Webhook.create!(
++      name: "Receiver",
++      url: "https://example.com/webhook",
++      board: boards(:writebook),
++      subscribed_actions: [ "card_published" ]
++    )
++    event = nil
++
++    assert_difference "Webhook::Delivery.count", 1 do
++      assert_enqueued_with(job: Webhook::DeliveryJob) do
++        event = boards(:writebook).events.create!(
++          action: "card_published",
++          creator: users(:david),
++          eventable: cards(:logo)
++        )
++      end
++    end
++
++    2.times { event.deliver_webhooks_later }
++    assert_equal 1, webhook.deliveries.count
++
++    stub_dns_resolution("93.184.216.34")
++    request = stub_request(:post, webhook.url).with(ipaddr: "93.184.216.34").to_return(status: 200)
++    perform_enqueued_jobs
++
++    assert_requested request, times: 1
++  end
++
++  test "does not deliver an event to unsubscribed webhooks" do
++    webhooks(:active).deactivate
++    Webhook.create!(
++      name: "Receiver",
++      url: "https://example.com/webhook",
++      board: boards(:writebook),
++      subscribed_actions: [ "card_closed" ]
++    )
++
++    assert_no_difference "Webhook::Delivery.count" do
++      assert_enqueued_jobs 0, only: Webhook::DeliveryJob do
++        boards(:writebook).events.create!(
++          action: "card_published",
++          creator: users(:david),
++          eventable: cards(:logo)
++        )
++      end
++    end
++  end
+ end
+diff --git a/test/models/webhook/delinquency_tracker_test.rb b/test/models/webhook/delinquency_tracker_test.rb
+new file mode 100644
+index 0000000..3790377
+--- /dev/null
++++ b/test/models/webhook/delinquency_tracker_test.rb
+@@ -0,0 +1,63 @@
++require "test_helper"
++
++class Webhook::DelinquencyTrackerTest < ActiveSupport::TestCase
++  setup do
++    @webhook = Webhook.create!(
++      name: "Unreliable receiver",
++      url: "https://example.com/webhook",
++      board: boards(:writebook)
++    )
++    @tracker = @webhook.delinquency_tracker
++  end
++
++  test "deactivates the webhook after ten consecutive failures within an hour" do
++    9.times { @tracker.record(failed_delivery) }
++
++    assert_equal 9, @tracker.reload.consecutive_failures_count
++    assert @webhook.reload.active?
++
++    @tracker.record(failed_delivery)
++
++    assert_equal 10, @tracker.reload.consecutive_failures_count
++    assert_not @webhook.reload.active?
++  end
++
++  test "a success resets consecutive failures" do
++    5.times { @tracker.record(failed_delivery) }
++    @tracker.record(successful_delivery)
++
++    assert_equal 0, @tracker.reload.consecutive_failures_count
++    assert_nil @tracker.first_failure_at
++
++    9.times { @tracker.record(failed_delivery) }
++    assert @webhook.reload.active?
++  end
++
++  test "a failure window older than an hour starts over" do
++    9.times { @tracker.record(failed_delivery) }
++    @tracker.update!(first_failure_at: 61.minutes.ago)
++
++    @tracker.record(failed_delivery)
++
++    assert_equal 1, @tracker.reload.consecutive_failures_count
++    assert @webhook.reload.active?
++  end
++
++  test "reactivation resets the failure history" do
++    10.times { @tracker.record(failed_delivery) }
++    @webhook.reload.activate
++
++    assert @webhook.active?
++    assert_equal 0, @tracker.reload.consecutive_failures_count
++    assert_nil @tracker.first_failure_at
++  end
++
++  private
++    def failed_delivery
++      Webhook::Delivery.new(state: :completed, response: { code: 500 })
++    end
++
++    def successful_delivery
++      Webhook::Delivery.new(state: :completed, response: { code: 204 })
++    end
++end
+diff --git a/test/models/webhook/delivery_execution_test.rb b/test/models/webhook/delivery_execution_test.rb
+new file mode 100644
+index 0000000..2916634
+--- /dev/null
++++ b/test/models/webhook/delivery_execution_test.rb
+@@ -0,0 +1,86 @@
++require "test_helper"
++
++class Webhook::DeliveryExecutionTest < ActiveSupport::TestCase
++  PUBLIC_IP = "93.184.216.34"
++
++  setup do
++    @webhook = webhooks(:active)
++    @event = events(:layout_commented)
++    @delivery = Webhook::Delivery.create!(webhook: @webhook, event: @event)
++    stub_dns_resolution(PUBLIC_IP)
++  end
++
++  test "posts a signed event and records the response exactly once" do
++    captured_request = nil
++    request = stub_request(:post, @webhook.url)
++      .with(ipaddr: PUBLIC_IP) { |request| captured_request = request; true }
++      .to_return(status: 201, headers: { "Content-Type" => "application/json" })
++
++    @delivery.deliver
++    @delivery.deliver
++
++    assert_requested request, times: 1
++    assert @delivery.completed?
++    assert @delivery.succeeded?
++    assert_equal 201, @delivery.response[:code]
++    assert_equal "application/json", @delivery.response.dig(:headers, "content-type")
++
++    payload = JSON.parse(captured_request.body)
++    assert_equal @event.id, payload["id"]
++    assert_equal "comment_created", payload["action"]
++    assert_equal @event.eventable_id, payload.dig("eventable", "id")
++    assert_equal "http://example.com#{@event.account.slug}/cards/#{@event.card.number}", payload.dig("eventable", "card", "url")
++
++    expected_signature = OpenSSL::HMAC.hexdigest("SHA256", @webhook.signing_secret, captured_request.body)
++    assert_equal expected_signature, captured_request.headers["X-Webhook-Signature"]
++    assert_equal expected_signature, @delivery.request.dig("headers", "X-Webhook-Signature")
++    assert_equal "application/json", captured_request.headers["Content-Type"]
++    assert_equal @event.created_at.utc.iso8601, captured_request.headers["X-Webhook-Timestamp"]
++  end
++
++  test "records an unsuccessful HTTP response without retrying" do
++    request = stub_request(:post, @webhook.url).with(ipaddr: PUBLIC_IP).to_return(status: 422)
++
++    @delivery.deliver
++    @delivery.deliver
++
++    assert_requested request, times: 1
++    assert @delivery.completed?
++    assert @delivery.failed?
++    assert_equal 422, @delivery.response[:code]
++    assert_equal 1, @webhook.delinquency_tracker.reload.consecutive_failures_count
++  end
++
++  test "records a network error without retrying" do
++    request = stub_request(:post, @webhook.url).with(ipaddr: PUBLIC_IP).to_timeout
++
++    @delivery.deliver
++    @delivery.deliver
++
++    assert_requested request, times: 1
++    assert @delivery.errored?
++    assert @delivery.failed?
++    assert_equal "destination_unreachable", @delivery.response[:error]
++    assert_equal 1, @webhook.delinquency_tracker.reload.consecutive_failures_count
++  end
++
++  test "does not post to a private destination" do
++    stub_dns_resolution("127.0.0.1")
++
++    @delivery.deliver
++
++    assert_not_requested :post, @webhook.url
++    assert @delivery.errored?
++    assert_equal "destination_unreachable", @delivery.response[:error]
++  end
++
++  test "cleanup deletes deliveries older than a week" do
++    @delivery.update_columns(created_at: 8.days.ago)
++    recent_delivery = Webhook::Delivery.create!(webhook: @webhook, event: events(:text_published))
++
++    Webhook::Delivery.cleanup
++
++    assert_not Webhook::Delivery.exists?(@delivery.id)
++    assert Webhook::Delivery.exists?(recent_delivery.id)
++  end
++end
+diff --git a/test/models/webhook_test.rb b/test/models/webhook_test.rb
+index 5d723a3..121c1a6 100644
+--- a/test/models/webhook_test.rb
++++ b/test/models/webhook_test.rb
+@@ -6,6 +6,7 @@ class WebhookTest < ActiveSupport::TestCase
+     assert webhook.persisted?
+     assert webhook.active?
+     assert webhook.signing_secret.present?
++    assert webhook.delinquency_tracker.present?
+   end
+ 
+   test "validates the url" do
