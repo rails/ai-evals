@@ -1,0 +1,1498 @@
+diff --git a/app/jobs/account/recalculate_storage_job.rb b/app/jobs/account/recalculate_storage_job.rb
+new file mode 100644
+index 0000000..475338c
+--- /dev/null
++++ b/app/jobs/account/recalculate_storage_job.rb
+@@ -0,0 +1,16 @@
++class Account::RecalculateStorageJob < ApplicationJob
++  queue_as :backend
++
++  # Totals can trail by a bit, so more urgent jobs go first, like when lots of accounts are
++  # recalculated at once after a deploy.
++  queue_with_priority 10
++
++  # Calculations of the same account run one at a time, so they can't trample over each other.
++  limits_concurrency to: 1, key: ->(account) { account }, duration: 5.minutes
++
++  discard_on ActiveJob::DeserializationError
++
++  def perform(account)
++    account.recalculate_storage_now
++  end
++end
+diff --git a/app/jobs/reconcile_storage_job.rb b/app/jobs/reconcile_storage_job.rb
+new file mode 100644
+index 0000000..5fd4611
+--- /dev/null
++++ b/app/jobs/reconcile_storage_job.rb
+@@ -0,0 +1,10 @@
++# Safety net for the storage totals. Totals are kept up to date as things change, but a job can get
++# lost, and accounts that predate storage tracking have never been calculated. This finds the accounts
++# that need another look and schedules them to be recalculated.
++class ReconcileStorageJob < ApplicationJob
++  queue_as :backend
++
++  def perform
++    Account.reconcile_storage
++  end
++end
+diff --git a/app/models/account.rb b/app/models/account.rb
+index 18d4f42..7dbd0d0 100644
+--- a/app/models/account.rb
++++ b/app/models/account.rb
+@@ -1,5 +1,5 @@
+ class Account < ApplicationRecord
+-  include Cancellable, Entropic, Incineratable, MultiTenantable, Searchable, Seedeable
++  include Cancellable, Entropic, Incineratable, MultiTenantable, Searchable, Seedeable, Storage
+ 
+   has_one :join_code, dependent: :destroy
+   has_many :users, dependent: :destroy
+diff --git a/app/models/account/import.rb b/app/models/account/import.rb
+index feb41c4..6e3f9de 100644
+--- a/app/models/account/import.rb
++++ b/app/models/account/import.rb
+@@ -49,6 +49,7 @@ class Account::Import < ApplicationRecord
+ 
+     add_importer_to_all_access_boards
+     reconcile_cards_count
++    account.recalculate_storage_later
+ 
+     mark_completed
+   rescue Account::DataTransfer::RecordSet::ConflictError => e
+diff --git a/app/models/account/storage.rb b/app/models/account/storage.rb
+new file mode 100644
+index 0000000..6674dae
+--- /dev/null
++++ b/app/models/account/storage.rb
+@@ -0,0 +1,65 @@
++module Account::Storage
++  extend ActiveSupport::Concern
++
++  # How long to wait before recalculating, so that a burst of changes is picked up by a single job.
++  DEBOUNCE = 5.seconds
++
++  # How long a total can stay stale or uncalculated before it's considered lost track of.
++  RECONCILE_AFTER = 15.minutes
++
++  included do
++    has_one :storage_total, as: :owner, dependent: :delete
++
++    scope :needing_storage_reconciliation, -> {
++      where(id: StorageTotal.outdated.where(updated_at: ...RECONCILE_AFTER.ago).select(:account_id))
++        .or(where.not(id: StorageTotal.where(owner_type: "Account").select(:owner_id)))
++        .or(where(id: Board.where.not(id: StorageTotal.boards.select(:owner_id)).select(:account_id)))
++    }
++  end
++
++  class_methods do
++    def reconcile_storage
++      needing_storage_reconciliation.find_each(&:recalculate_storage_later)
++    end
++  end
++
++  # Everything counted across all of the account's boards. Calculated in the background, so it
++  # trails changes by a few seconds.
++  def bytes_used
++    StorageTotal.bytes_for(self)
++  end
++
++  def recalculate_storage_later
++    ActiveRecord.after_all_transactions_commit do
++      if StorageTotal.lease(self)
++        Current.with_account(self) do
++          Account::RecalculateStorageJob.set(wait: DEBOUNCE).perform_later(self)
++        end
++      end
++    end
++  end
++
++  def recalculate_storage_now
++    if total = StorageTotal.for(self)
++      total.release_lease
++
++      boards_needing_storage_recalculation.find_each(&:recalculate_storage)
++      delete_storage_totals_of_missing_boards
++
++      # Calculations that overlap, like when one runs longer than expected, take turns adding up, so
++      # the one that finishes last is also the one that added up last.
++      total.with_lock do
++        total.record boards.joins(:storage_total).sum("storage_totals.bytes_used").to_i
++      end
++    end
++  end
++
++  private
++    def boards_needing_storage_recalculation
++      boards.left_joins(:storage_total).merge(StorageTotal.outdated.or(StorageTotal.where(id: nil)))
++    end
++
++    def delete_storage_totals_of_missing_boards
++      StorageTotal.boards.where(account_id: id).where.not(owner_id: boards.select(:id)).delete_all
++    end
++end
+diff --git a/app/models/board.rb b/app/models/board.rb
+index 9f1bcd5..9839f77 100644
+--- a/app/models/board.rb
++++ b/app/models/board.rb
+@@ -1,5 +1,5 @@
+ class Board < ApplicationRecord
+-  include Accessible, AutoPostponing, Broadcastable, Cards, Entropic, Filterable, Publishable, Triageable
++  include Accessible, AutoPostponing, Broadcastable, Cards, Entropic, Filterable, Publishable, Storage, Triageable
+ 
+   belongs_to :creator, class_name: "User", default: -> { Current.user }
+   belongs_to :account, default: -> { creator.account }
+diff --git a/app/models/board/storage.rb b/app/models/board/storage.rb
+new file mode 100644
+index 0000000..c9e86e7
+--- /dev/null
++++ b/app/models/board/storage.rb
+@@ -0,0 +1,43 @@
++module Board::Storage
++  extend ActiveSupport::Concern
++
++  included do
++    has_one :storage_total, as: :owner, dependent: :delete
++  end
++
++  # Card images and the files embedded in the board's description, its cards' descriptions and the
++  # comments on its cards. Calculated in the background, so it trails changes by a few seconds.
++  def bytes_used
++    StorageTotal.bytes_for(self)
++  end
++
++  # Call when something that counts towards the board's storage changes, so its total is recalculated.
++  # The account can be gone by the time the change is committed, like when it's being destroyed.
++  def invalidate_storage
++    ActiveRecord.after_all_transactions_commit do
++      StorageTotal.invalidate(self)
++      account&.recalculate_storage_later
++    end
++  end
++
++  def recalculate_storage
++    if total = StorageTotal.for(self)
++      generation = total.current_generation
++      total.record calculate_bytes_used, generation: generation
++    end
++  end
++
++  private
++    def calculate_bytes_used
++      storage_usages.sum { |usage| usage.sum("active_storage_blobs.byte_size").to_i }
++    end
++
++    def storage_usages
++      [
++        cards.joins(:image_blob),
++        cards.joins(rich_text_description: :embeds_blobs),
++        Comment.joins(:card).where(cards: { board_id: id }).joins(rich_text_body: :embeds_blobs),
++        Board.where(id: id).joins(rich_text_public_description: :embeds_blobs)
++      ]
++    end
++end
+diff --git a/app/models/card.rb b/app/models/card.rb
+index 19c3fc2..c772e54 100644
+--- a/app/models/card.rb
++++ b/app/models/card.rb
+@@ -81,6 +81,8 @@ class Card < ApplicationRecord
+         grant_access_to_assignees unless board.all_access?
+       end
+ 
++      old_board.invalidate_storage
++      board.invalidate_storage
+       remove_inaccessible_notifications_later
+       clean_inaccessible_data_later
+     end
+diff --git a/app/models/storage_total.rb b/app/models/storage_total.rb
+new file mode 100644
+index 0000000..38445ac
+--- /dev/null
++++ b/app/models/storage_total.rb
+@@ -0,0 +1,88 @@
++# The storage used by an account or a board, calculated in the background.
++#
++# Totals are too expensive to work out on demand, so jobs keep them up to date instead. To never miss
++# a change, even when many people change things while a calculation is running, each total also keeps
++# the bookkeeping those jobs need:
++#
++# * +generation+ is bumped whenever something that counts towards a board changes. A calculation reads
++#   the generation before it reads anything else and stores that as +calculated_generation+ along with
++#   its result. A total is stale while its generation is ahead of the one it was calculated for.
++#
++#   Changes are only recorded once they are committed, so a calculation that saw generation N has seen
++#   every change up to N. Changes made while it runs bump the generation again, so they get another
++#   calculation. And a slow calculation can't overwrite the result of a newer one, because results are
++#   only stored for the same or a later generation than the one already stored.
++#
++# * +scheduled_at+ is a lease held by an account's total while a recalculation of its boards is
++#   pending, so that a burst of changes enqueues a single job rather than one per change. Leases
++#   expire, so a job that went missing can't stop an account from being recalculated forever.
++class StorageTotal < ApplicationRecord
++  LEASE = 5.minutes
++  MAX_AGE = 7.days
++
++  belongs_to :account, default: -> { owner.account }
++  belongs_to :owner, polymorphic: true
++
++  scope :boards, -> { where(owner_type: "Board") }
++  scope :stale, -> { where("storage_totals.generation > storage_totals.calculated_generation") }
++
++  # Stale, never calculated, or not calculated in a long time. Recalculating regularly corrects any
++  # drift from changes that went unnoticed, like files removed straight from the database.
++  scope :outdated, -> { stale.or(where(calculated_at: nil)).or(where(calculated_at: ...MAX_AGE.ago)) }
++
++  class << self
++    def bytes_for(owner)
++      where(owner: owner).pick(:bytes_used).to_i
++    end
++
++    # The owner's total, which is created if needed unless the owner no longer exists.
++    def for(owner)
++      find_by(owner: owner) || (create_or_find_by!(owner: owner) if owner.class.exists?(owner.id))
++    end
++
++    # Records that something counted towards the board changed.
++    def invalidate(board)
++      if bump(board).zero? && self.for(board)
++        bump(board)
++      end
++    end
++
++    # Takes the lease to schedule a recalculation for the account, unless one is already pending.
++    def lease(account)
++      self.for(account)&.acquire_lease
++    end
++
++    private
++      def bump(board)
++        where(owner: board).update_all([ "generation = generation + 1, updated_at = ?", Time.current ])
++      end
++  end
++
++  def acquire_lease
++    if lease_expired?
++      self.class.where(id: id).where("scheduled_at IS NULL OR scheduled_at < ?", LEASE.ago)
++        .update_all(scheduled_at: Time.current, updated_at: Time.current).positive?
++    else
++      false
++    end
++  end
++
++  def release_lease
++    update_columns scheduled_at: nil
++  end
++
++  def current_generation
++    self.class.where(id: id).pick(:generation)
++  end
++
++  # Stores the result of a calculation done for +generation+, unless a newer one is already stored.
++  def record(bytes, generation: 0)
++    self.class.where(id: id).where("calculated_generation <= ?", generation)
++      .update_all(bytes_used: bytes, calculated_generation: generation, calculated_at: Time.current, updated_at: Time.current)
++  end
++
++  private
++    def lease_expired?
++      scheduled_at.nil? || scheduled_at < LEASE.ago
++    end
++end
+diff --git a/config/recurring.yml b/config/recurring.yml
+index 894c57b..d94a910 100644
+--- a/config/recurring.yml
++++ b/config/recurring.yml
+@@ -13,6 +13,9 @@ production: &production
+   delete_unused_tags:
+     class: DeleteUnusedTagsJob
+     schedule: every day at 04:02
++  reconcile_storage:
++    class: ReconcileStorageJob
++    schedule: every hour at minute 35
+ 
+   # Operations cleanup and backups
+   clear_solid_queue_finished_jobs:
+diff --git a/db/migrate/20261221120000_create_storage_totals.rb b/db/migrate/20261221120000_create_storage_totals.rb
+new file mode 100644
+index 0000000..67b98f2
+--- /dev/null
++++ b/db/migrate/20261221120000_create_storage_totals.rb
+@@ -0,0 +1,19 @@
++class CreateStorageTotals < ActiveRecord::Migration[8.2]
++  def change
++    create_table :storage_totals, id: :uuid do |t|
++      t.uuid :account_id, null: false
++      t.string :owner_type, null: false
++      t.uuid :owner_id, null: false
++      t.bigint :bytes_used, null: false, default: 0
++      t.bigint :generation, null: false, default: 0
++      t.bigint :calculated_generation, null: false, default: 0
++      t.datetime :calculated_at
++      t.datetime :scheduled_at
++
++      t.timestamps
++
++      t.index [ :owner_type, :owner_id ], unique: true
++      t.index [ :account_id, :owner_type ]
++    end
++  end
++end
+diff --git a/db/schema.rb b/db/schema.rb
+index 81a3526..56c0f1e 100644
+--- a/db/schema.rb
++++ b/db/schema.rb
+@@ -10,7 +10,7 @@
+ #
+ # It's strongly recommended that you check this file into your version control system.
+ 
+-ActiveRecord::Schema[8.2].define(version: 2026_07_09_120000) do
++ActiveRecord::Schema[8.2].define(version: 2026_12_21_120000) do
+   create_table "accesses", id: :uuid, charset: "utf8mb4", collation: "utf8mb4_0900_ai_ci", force: :cascade do |t|
+     t.datetime "accessed_at"
+     t.uuid "account_id", null: false
+@@ -731,6 +731,21 @@ ActiveRecord::Schema[8.2].define(version: 2026_07_09_120000) do
+     t.index ["card_id"], name: "index_steps_on_card_id"
+   end
+ 
++  create_table "storage_totals", id: :uuid, charset: "utf8mb4", collation: "utf8mb4_0900_ai_ci", force: :cascade do |t|
++    t.uuid "account_id", null: false
++    t.bigint "bytes_used", default: 0, null: false
++    t.datetime "calculated_at"
++    t.bigint "calculated_generation", default: 0, null: false
++    t.datetime "created_at", null: false
++    t.bigint "generation", default: 0, null: false
++    t.uuid "owner_id", null: false
++    t.string "owner_type", null: false
++    t.datetime "scheduled_at"
++    t.datetime "updated_at", null: false
++    t.index ["account_id", "owner_type"], name: "index_storage_totals_on_account_id_and_owner_type"
++    t.index ["owner_type", "owner_id"], name: "index_storage_totals_on_owner_type_and_owner_id", unique: true
++  end
++
+   create_table "taggings", id: :uuid, charset: "utf8mb4", collation: "utf8mb4_0900_ai_ci", force: :cascade do |t|
+     t.uuid "account_id", null: false
+     t.uuid "card_id", null: false
+diff --git a/db/schema_sqlite.rb b/db/schema_sqlite.rb
+index 1c89abe..6a8fa5c 100644
+--- a/db/schema_sqlite.rb
++++ b/db/schema_sqlite.rb
+@@ -10,7 +10,7 @@
+ #
+ # It's strongly recommended that you check this file into your version control system.
+ 
+-ActiveRecord::Schema[8.2].define(version: 2026_07_09_120000) do
++ActiveRecord::Schema[8.2].define(version: 2026_12_21_120000) do
+   create_table "accesses", id: :uuid, force: :cascade do |t|
+     t.datetime "accessed_at"
+     t.uuid "account_id", null: false
+@@ -504,6 +504,21 @@ ActiveRecord::Schema[8.2].define(version: 2026_07_09_120000) do
+     t.index ["card_id"], name: "index_steps_on_card_id"
+   end
+ 
++  create_table "storage_totals", id: :uuid, force: :cascade do |t|
++    t.uuid "account_id", null: false
++    t.bigint "bytes_used", default: 0, null: false
++    t.datetime "calculated_at"
++    t.bigint "calculated_generation", default: 0, null: false
++    t.datetime "created_at", null: false
++    t.bigint "generation", default: 0, null: false
++    t.uuid "owner_id", null: false
++    t.string "owner_type", limit: 255, null: false
++    t.datetime "scheduled_at"
++    t.datetime "updated_at", null: false
++    t.index ["account_id", "owner_type"], name: "index_storage_totals_on_account_id_and_owner_type"
++    t.index ["owner_type", "owner_id"], name: "index_storage_totals_on_owner_type_and_owner_id", unique: true
++  end
++
+   create_table "taggings", id: :uuid, force: :cascade do |t|
+     t.uuid "account_id", null: false
+     t.uuid "card_id", null: false
+diff --git a/lib/rails_ext/active_storage_attachment_storage_tracking.rb b/lib/rails_ext/active_storage_attachment_storage_tracking.rb
+new file mode 100644
+index 0000000..1b28ac1
+--- /dev/null
++++ b/lib/rails_ext/active_storage_attachment_storage_tracking.rb
+@@ -0,0 +1,42 @@
++# Lets boards know when files that count towards their storage come and go: card images, and files
++# embedded in the descriptions of boards and cards and in comments.
++#
++# Attachments that are deleted in bulk, like with +delete_all+ or when many attached files are
++# detached at once, aren't noticed. The regular recalculation of storage totals corrects those.
++module ActiveStorageAttachmentStorageTracking
++  extend ActiveSupport::Concern
++
++  included do
++    after_create :invalidate_storage
++    after_destroy :invalidate_storage
++  end
++
++  # Detaching and purging attachments deletes them without running any callbacks.
++  def delete
++    board = storage_board
++    super.tap { board&.invalidate_storage }
++  end
++
++  private
++    def invalidate_storage
++      storage_board&.invalidate_storage
++    end
++
++    # Checks the type before loading the record, as most attachments, like avatars and variants,
++    # don't count towards anything.
++    def storage_board
++      case record_type
++      when "Card"
++        record&.board
++      when "ActionText::RichText"
++        case owner = record&.record
++        when Board then owner
++        when Card, Comment then owner.board
++        end
++      end
++    end
++end
++
++ActiveSupport.on_load :active_storage_attachment do
++  include ActiveStorageAttachmentStorageTracking
++end
+diff --git a/test/jobs/account/recalculate_storage_job_test.rb b/test/jobs/account/recalculate_storage_job_test.rb
+new file mode 100644
+index 0000000..35896da
+--- /dev/null
++++ b/test/jobs/account/recalculate_storage_job_test.rb
+@@ -0,0 +1,40 @@
++require "test_helper"
++
++class Account::RecalculateStorageJobTest < ActiveJob::TestCase
++  include StorageTestHelper
++
++  setup do
++    Current.session = sessions(:david)
++
++    @account = accounts("37s")
++  end
++
++  test "recalculates the storage used by the account and its boards" do
++    attach_image cards(:logo), 100
++    clear_enqueued_jobs
++
++    Account::RecalculateStorageJob.perform_now @account
++
++    assert_equal 100, boards(:writebook).bytes_used
++    assert_equal 100, @account.bytes_used
++  end
++
++  test "runs one at a time for an account" do
++    job = Account::RecalculateStorageJob.new(@account)
++    other_job = Account::RecalculateStorageJob.new(@account)
++    job_of_other_account = Account::RecalculateStorageJob.new(accounts(:initech))
++
++    assert_equal 1, Account::RecalculateStorageJob.concurrency_limit
++    assert_equal job.concurrency_key, other_job.concurrency_key
++    assert_not_equal job.concurrency_key, job_of_other_account.concurrency_key
++  end
++
++  test "is discarded when the account is gone" do
++    Account::RecalculateStorageJob.perform_later accounts(:acme)
++    accounts(:acme).delete
++
++    assert_nothing_raised do
++      perform_enqueued_jobs only: Account::RecalculateStorageJob
++    end
++  end
++end
+diff --git a/test/jobs/reconcile_storage_job_test.rb b/test/jobs/reconcile_storage_job_test.rb
+new file mode 100644
+index 0000000..291f876
+--- /dev/null
++++ b/test/jobs/reconcile_storage_job_test.rb
+@@ -0,0 +1,32 @@
++require "test_helper"
++
++class ReconcileStorageJobTest < ActiveJob::TestCase
++  include StorageTestHelper
++
++  test "schedules the accounts that were never calculated" do
++    assert_enqueued_jobs Account.count, only: Account::RecalculateStorageJob do
++      ReconcileStorageJob.perform_now
++    end
++  end
++
++  test "leaves accounts that are up to date alone" do
++    ReconcileStorageJob.perform_now
++    perform_enqueued_jobs only: Account::RecalculateStorageJob
++
++    assert_no_enqueued_jobs only: Account::RecalculateStorageJob do
++      ReconcileStorageJob.perform_now
++    end
++  end
++
++  test "backfills the totals of existing accounts" do
++    Board.any_instance.stubs(:invalidate_storage)
++    attach_image cards(:logo), 100
++    attach_image cards(:radio), 7
++
++    ReconcileStorageJob.perform_now
++    perform_enqueued_jobs only: Account::RecalculateStorageJob
++
++    assert_equal 100, accounts("37s").bytes_used
++    assert_equal 7, accounts(:initech).bytes_used
++  end
++end
+diff --git a/test/lib/rails_ext/active_storage_attachment_storage_tracking_test.rb b/test/lib/rails_ext/active_storage_attachment_storage_tracking_test.rb
+new file mode 100644
+index 0000000..566390d
+--- /dev/null
++++ b/test/lib/rails_ext/active_storage_attachment_storage_tracking_test.rb
+@@ -0,0 +1,164 @@
++require "test_helper"
++
++class ActiveStorageAttachmentStorageTrackingTest < ActiveSupport::TestCase
++  include StorageTestHelper
++
++  setup do
++    Current.session = sessions(:david)
++
++    @board = boards(:writebook)
++    @card = cards(:logo)
++  end
++
++  test "attaching a card image invalidates the storage of its board" do
++    assert_invalidates @board do
++      attach_image @card, 10
++    end
++  end
++
++  test "detaching, purging or destroying a card image invalidates the storage of its board" do
++    attach_image @card, 10
++    assert_invalidates(@board) { @card.image.detach }
++
++    attach_image @card, 10
++    assert_invalidates(@board) { @card.image.purge }
++
++    attach_image @card, 10
++    assert_invalidates(@board) { @card.image.purge_later }
++
++    attach_image @card, 10
++    assert_invalidates(@board) { @card.image_attachment.destroy! }
++  end
++
++  test "replacing a card image invalidates the storage of its board" do
++    attach_image @card, 10
++
++    assert_invalidates @board do
++      attach_image @card, 20
++    end
++  end
++
++  test "files embedded in card descriptions invalidate the storage of their board" do
++    assert_invalidates @board do
++      @card.update! description: rich_text_embedding(10)
++    end
++
++    assert_invalidates @board do
++      @card.update! description: "Nothing embedded"
++    end
++  end
++
++  test "files embedded in comments invalidate the storage of their board" do
++    comment = nil
++
++    assert_invalidates @board do
++      comment = @card.comments.create! body: rich_text_embedding(10), creator: users(:david)
++    end
++
++    assert_invalidates @board do
++      comment.destroy!
++    end
++  end
++
++  test "files embedded in the description of a board invalidate its storage" do
++    assert_invalidates @board do
++      @board.update! public_description: rich_text_embedding(10)
++    end
++
++    assert_invalidates @board do
++      @board.update! public_description: "Nothing embedded"
++    end
++  end
++
++  test "destroying a card invalidates the storage of its board" do
++    attach_image @card, 10
++    @card.update! description: rich_text_embedding(10)
++
++    assert_invalidates @board do
++      @card.destroy!
++    end
++  end
++
++  test "only the board that has the file is invalidated" do
++    assert_not_invalidated boards(:private), boards(:miltons_wish_list) do
++      attach_image @card, 10
++      @card.update! description: rich_text_embedding(10)
++      @card.comments.create! body: rich_text_embedding(10), creator: users(:david)
++      @board.update! public_description: rich_text_embedding(10)
++    end
++  end
++
++  test "schedules a recalculation for the account" do
++    assert_enqueued_with job: Account::RecalculateStorageJob, args: [ @board.account ] do
++      attach_image @card, 10
++    end
++  end
++
++  test "avatars invalidate nothing" do
++    assert_no_invalidation do
++      users(:david).avatar.attach io: file_fixture("avatar.png").open, filename: "avatar.png", content_type: "image/png"
++      users(:david).avatar.purge
++    end
++  end
++
++  test "exports invalidate nothing" do
++    assert_no_invalidation do
++      export = Export.create!(account: Current.account, user: users(:david))
++      export.file.attach io: StringIO.new("x" * 100), filename: "export.zip", content_type: "application/zip"
++      export.file.purge
++    end
++  end
++
++  test "variants invalidate nothing" do
++    blob = upload_file(10)
++    variant_record = ActiveStorage::VariantRecord.create! blob: blob, variation_digest: "digest"
++
++    assert_no_invalidation do
++      variant_record.image.attach upload_file(5)
++      variant_record.image.purge
++    end
++  end
++
++  test "removing files of records that are gone still works" do
++    attach_image @card, 10
++    attachment = @card.image_attachment
++    Card.where(id: @card.id).delete_all
++
++    assert_nothing_raised do
++      attachment.reload.purge
++    end
++
++    assert_not ActiveStorage::Attachment.exists?(attachment.id)
++  end
++
++  test "removing embedded files of rich text that is gone still works" do
++    @card.update! description: rich_text_embedding(10)
++    attachment = @card.rich_text_description.embeds_attachments.first
++    ActionText::RichText.where(id: @card.rich_text_description.id).delete_all
++
++    assert_nothing_raised do
++      attachment.reload.purge
++    end
++
++    assert_not ActiveStorage::Attachment.exists?(attachment.id)
++  end
++
++  private
++    def assert_invalidates(board, &block)
++      assert_changes -> { generation_of(board) }, &block
++    end
++
++    def assert_not_invalidated(*boards, &block)
++      assert_no_changes -> { boards.map { |board| generation_of(board) } }, &block
++    end
++
++    def assert_no_invalidation(&block)
++      assert_no_enqueued_jobs only: Account::RecalculateStorageJob, &block
++
++      assert_equal 0, StorageTotal.count
++    end
++
++    def generation_of(board)
++      StorageTotal.where(owner: board).pick(:generation).to_i
++    end
++end
+diff --git a/test/models/account/import_test.rb b/test/models/account/import_test.rb
+index c1e9c2f..14f0947 100644
+--- a/test/models/account/import_test.rb
++++ b/test/models/account/import_test.rb
+@@ -1,6 +1,8 @@
+ require "test_helper"
+ 
+ class Account::ImportTest < ActiveSupport::TestCase
++  include StorageTestHelper
++
+   test "cleanup deletes completed imports older than 24 hours" do
+     identity = identities(:david)
+     old_completed = Account::Import.create!(account: Current.account, identity: identity, status: :completed, completed_at: 25.hours.ago)
+@@ -220,6 +222,49 @@ class Account::ImportTest < ActiveSupport::TestCase
+     export_tempfile&.unlink
+   end
+ 
++  test "import counts the storage used by the imported files" do
++    source_account = accounts("37s")
++    exporter = users(:david)
++    identity = exporter.identity
++    Current.session = sessions(:david)
++
++    attach_image cards(:logo), 100
++    cards(:layout).update! description: rich_text_embedding(10)
++    cards(:logo).comments.create! body: rich_text_embedding(5), creator: exporter
++    boards(:writebook).update! public_description: rich_text_embedding(1)
++    recalculate_storage
++    assert_equal 116, source_account.bytes_used
++
++    export = Account::Export.create!(account: source_account, user: exporter)
++    export.build
++
++    export_tempfile = Tempfile.new([ "export", ".zip" ])
++    export.file.open { |f| FileUtils.cp(f.path, export_tempfile.path) }
++
++    ActiveStorage::Blob.where(account: source_account).delete_all
++    source_account.destroy!
++
++    target_account = Account.create_with_owner(account: { name: "Import Test" }, owner: { identity: identity, name: exporter.name })
++    import = Account::Import.create!(identity: identity, account: target_account)
++    Current.set(account: target_account) do
++      import.file.attach(io: File.open(export_tempfile.path), filename: "export.zip", content_type: "application/zip")
++    end
++
++    import.check
++    import.process
++    assert import.completed?
++
++    assert_equal 0, target_account.bytes_used
++
++    recalculate_storage
++
++    assert_equal 116, target_account.bytes_used
++    assert_equal 116, target_account.boards.sum(&:bytes_used)
++  ensure
++    export_tempfile&.close
++    export_tempfile&.unlink
++  end
++
+   private
+     def account_digest(account)
+       {
+diff --git a/test/models/account/storage_test.rb b/test/models/account/storage_test.rb
+new file mode 100644
+index 0000000..cffcc1a
+--- /dev/null
++++ b/test/models/account/storage_test.rb
+@@ -0,0 +1,233 @@
++require "test_helper"
++
++class Account::StorageTest < ActiveSupport::TestCase
++  include StorageTestHelper
++
++  setup do
++    Current.session = sessions(:david)
++
++    @account = accounts("37s")
++    @board = boards(:writebook)
++  end
++
++  test "bytes used is zero when there is nothing to count" do
++    assert_equal 0, @account.bytes_used
++
++    @account.recalculate_storage_now
++
++    assert_equal 0, @account.bytes_used
++    assert_kind_of Integer, @account.bytes_used
++  end
++
++  test "counts everything on all of its boards" do
++    attach_image cards(:logo), 100
++    @board.update! public_description: rich_text_embedding(5)
++    boards(:private).update! public_description: rich_text_embedding(20, 30)
++    recalculate_storage
++
++    assert_equal 105, @board.bytes_used
++    assert_equal 50, boards(:private).bytes_used
++    assert_equal 155, @account.bytes_used
++  end
++
++  test "counts boards that have nothing yet" do
++    attach_image cards(:logo), 100
++    recalculate_storage
++
++    assert_equal 0, boards(:private).bytes_used
++    assert_equal 100, @account.bytes_used
++  end
++
++  test "does not count what other accounts have" do
++    attach_image cards(:logo), 100
++    attach_image cards(:radio), 7
++    recalculate_storage
++
++    assert_equal 100, @account.bytes_used
++    assert_equal 7, accounts(:initech).bytes_used
++    assert_equal 0, accounts(:acme).bytes_used
++  end
++
++  test "stops counting the files of boards that are destroyed" do
++    attach_image cards(:logo), 100
++    boards(:private).update! public_description: rich_text_embedding(20)
++    recalculate_storage
++    assert_equal 120, @account.bytes_used
++
++    @board.destroy!
++    recalculate_storage
++
++    assert_equal 20, @account.bytes_used
++  end
++
++  test "forgets the totals of boards that are gone" do
++    boards(:private).update! public_description: rich_text_embedding(20)
++    recalculate_storage
++    assert StorageTotal.exists?(owner: boards(:private))
++
++    boards(:private).delete
++    @account.recalculate_storage_now
++
++    assert_not StorageTotal.exists?(owner_type: "Board", owner_id: boards(:private).id)
++    assert_equal 0, @account.bytes_used
++  end
++
++  test "schedules a single recalculation for a burst of changes" do
++    assert_enqueued_jobs 1, only: Account::RecalculateStorageJob do
++      attach_image cards(:logo), 1
++      attach_image cards(:layout), 2
++      @board.update! public_description: rich_text_embedding(3)
++      boards(:private).update! public_description: rich_text_embedding(4)
++      cards(:logo).comments.create! body: rich_text_embedding(5), creator: users(:david)
++    end
++  end
++
++  test "schedules a recalculation for each account that changes" do
++    assert_enqueued_jobs 2, only: Account::RecalculateStorageJob do
++      attach_image cards(:logo), 1
++      attach_image cards(:radio), 2
++    end
++  end
++
++  test "schedules another recalculation for changes made once the last one started" do
++    attach_image cards(:logo), 1
++    recalculate_storage
++
++    assert_enqueued_jobs 1, only: Account::RecalculateStorageJob do
++      attach_image cards(:layout), 2
++    end
++  end
++
++  test "schedules a recalculation again when the pending one went missing" do
++    attach_image cards(:logo), 1
++    clear_enqueued_jobs
++
++    assert_no_enqueued_jobs only: Account::RecalculateStorageJob do
++      attach_image cards(:layout), 2
++    end
++
++    travel StorageTotal::LEASE + 1.minute do
++      assert_enqueued_jobs 1, only: Account::RecalculateStorageJob do
++        attach_image cards(:text), 4
++      end
++    end
++  end
++
++  test "waits a bit before recalculating so that changes can pile up" do
++    freeze_time do
++      attach_image cards(:logo), 1
++
++      assert_enqueued_with job: Account::RecalculateStorageJob, args: [ @account ], at: Account::Storage::DEBOUNCE.from_now
++    end
++  end
++
++  test "schedules the recalculation within the context of the account whatever the current one" do
++    Current.without_account do
++      @account.recalculate_storage_later
++    end
++
++    job = enqueued_jobs.find { |job| job["job_class"] == "Account::RecalculateStorageJob" }
++
++    assert_equal @account.to_gid.to_s, job["account"].to_s
++  end
++
++  test "does not schedule a recalculation for changes that are rolled back" do
++    assert_no_enqueued_jobs only: Account::RecalculateStorageJob do
++      ActiveRecord::Base.transaction do
++        attach_image cards(:logo), 1
++        raise ActiveRecord::Rollback
++      end
++    end
++
++    assert_equal 0, StorageTotal.count
++  end
++
++  test "reconciling schedules accounts that were never calculated" do
++    assert_enqueued_jobs Account.count, only: Account::RecalculateStorageJob do
++      Account.reconcile_storage
++    end
++
++    recalculate_storage
++
++    assert_no_enqueued_jobs only: Account::RecalculateStorageJob do
++      Account.reconcile_storage
++    end
++  end
++
++  test "reconciling counts files that were attached before totals were tracked" do
++    Board.any_instance.stubs(:invalidate_storage)
++    attach_image cards(:logo), 100
++    @board.update! public_description: rich_text_embedding(20)
++    Board.any_instance.unstub(:invalidate_storage)
++
++    Account.reconcile_storage
++    recalculate_storage
++
++    assert_equal 120, @board.bytes_used
++    assert_equal 120, @account.bytes_used
++  end
++
++  test "reconciling schedules accounts with boards that were never calculated" do
++    reconcile_all_accounts
++    new_board = Board.create! name: "Fresh", creator: users(:david)
++
++    assert_enqueued_with job: Account::RecalculateStorageJob, args: [ @account ] do
++      Account.reconcile_storage
++    end
++
++    recalculate_storage
++
++    assert StorageTotal.exists?(owner: new_board)
++    assert_no_enqueued_jobs only: Account::RecalculateStorageJob do
++      Account.reconcile_storage
++    end
++  end
++
++  test "reconciling schedules accounts whose totals stayed out of date" do
++    reconcile_all_accounts
++    attach_image cards(:logo), 100
++    clear_enqueued_jobs
++
++    assert_no_enqueued_jobs only: Account::RecalculateStorageJob do
++      Account.reconcile_storage
++    end
++
++    travel Account::Storage::RECONCILE_AFTER + 1.minute do
++      assert_enqueued_jobs 1, only: Account::RecalculateStorageJob do
++        Account.reconcile_storage
++      end
++
++      recalculate_storage
++    end
++
++    assert_equal 100, @account.bytes_used
++  end
++
++  test "reconciling schedules accounts that weren't calculated for a long time" do
++    reconcile_all_accounts
++
++    assert_no_enqueued_jobs only: Account::RecalculateStorageJob do
++      Account.reconcile_storage
++    end
++
++    travel StorageTotal::MAX_AGE + 1.day do
++      assert_enqueued_jobs Account.count, only: Account::RecalculateStorageJob do
++        Account.reconcile_storage
++      end
++    end
++  end
++
++  test "reconciling leaves accounts alone while a recalculation is pending" do
++    Account.reconcile_storage
++
++    assert_no_enqueued_jobs only: Account::RecalculateStorageJob do
++      Account.reconcile_storage
++    end
++  end
++
++  private
++    def reconcile_all_accounts
++      Account.reconcile_storage
++      recalculate_storage
++    end
++end
+diff --git a/test/models/board/storage_test.rb b/test/models/board/storage_test.rb
+new file mode 100644
+index 0000000..6079501
+--- /dev/null
++++ b/test/models/board/storage_test.rb
+@@ -0,0 +1,262 @@
++require "test_helper"
++
++class Board::StorageTest < ActiveSupport::TestCase
++  include StorageTestHelper
++
++  setup do
++    Current.session = sessions(:david)
++
++    @board = boards(:writebook)
++    @card = cards(:logo)
++  end
++
++  test "bytes used is zero when there is nothing to count" do
++    recalculate_storage
++
++    assert_equal 0, @board.bytes_used
++    assert_equal 0, Board.new.bytes_used
++  end
++
++  test "counts card images" do
++    attach_image @card, 100
++    recalculate_storage
++
++    assert_equal 100, @board.bytes_used
++  end
++
++  test "counts files embedded in card descriptions" do
++    @card.update! description: rich_text_embedding(30, 40)
++    recalculate_storage
++
++    assert_equal 70, @board.bytes_used
++  end
++
++  test "counts files embedded in comments" do
++    @card.comments.create! body: rich_text_embedding(25), creator: users(:david)
++    @card.comments.create! body: rich_text_embedding(5), creator: users(:kevin)
++    recalculate_storage
++
++    assert_equal 30, @board.bytes_used
++  end
++
++  test "counts files embedded in the board description" do
++    @board.update! public_description: rich_text_embedding(60)
++    recalculate_storage
++
++    assert_equal 60, @board.bytes_used
++  end
++
++  test "counts everything on the board and its cards" do
++    attach_image @card, 100
++    @card.update! description: rich_text_embedding(50)
++    @card.comments.create! body: rich_text_embedding(25), creator: users(:david)
++    cards(:layout).update! description: rich_text_embedding(7)
++    @board.update! public_description: rich_text_embedding(3)
++    recalculate_storage
++
++    assert_equal 185, @board.bytes_used
++  end
++
++  test "counts only what is on the board" do
++    attach_image @card, 100
++    attach_image cards(:radio), 9
++    @board.update! public_description: rich_text_embedding(4)
++    boards(:miltons_wish_list).update! public_description: rich_text_embedding(2)
++    recalculate_storage
++
++    assert_equal 104, @board.bytes_used
++    assert_equal 0, boards(:private).bytes_used
++    assert_equal 11, boards(:miltons_wish_list).bytes_used
++  end
++
++  test "ignores files that aren't images or embeds on cards, comments and boards" do
++    users(:david).avatar.attach io: file_fixture("avatar.png").open, filename: "avatar.png", content_type: "image/png"
++    Export.create!(account: Current.account, user: users(:david)).file.attach io: StringIO.new("x" * 500), filename: "export.zip", content_type: "application/zip"
++    upload_file 400
++    recalculate_storage
++
++    assert_equal 0, @board.bytes_used
++    assert_equal 0, @board.account.bytes_used
++  end
++
++  test "ignores remote attachments" do
++    @card.update! description: <<~HTML
++      <p>Watch this</p>
++      <action-text-attachment url="https://example.com/video.mp4" content-type="video/mp4" filename="video.mp4"></action-text-attachment>
++    HTML
++    recalculate_storage
++
++    assert_equal 0, @board.bytes_used
++  end
++
++  test "stops counting images that are removed" do
++    attach_image @card, 100
++    recalculate_storage
++    assert_equal 100, @board.bytes_used
++
++    @card.image.purge_later
++    recalculate_storage
++
++    assert_equal 0, @board.bytes_used
++  end
++
++  test "stops counting images that are detached" do
++    attach_image @card, 100
++    recalculate_storage
++
++    @card.image.detach
++    recalculate_storage
++
++    assert_equal 0, @board.bytes_used
++  end
++
++  test "counts the new image when an image is replaced" do
++    attach_image @card, 100
++    recalculate_storage
++
++    attach_image @card, 40
++    recalculate_storage
++
++    assert_equal 40, @board.bytes_used
++  end
++
++  test "stops counting files that are removed from descriptions and comments" do
++    comment = @card.comments.create! body: rich_text_embedding(25), creator: users(:david)
++    @card.update! description: rich_text_embedding(50)
++    recalculate_storage
++    assert_equal 75, @board.bytes_used
++
++    @card.update! description: "<p>Nothing to see here</p>"
++    comment.update! body: "Gone too"
++    recalculate_storage
++
++    assert_equal 0, @board.bytes_used
++  end
++
++  test "stops counting files of destroyed comments and cards" do
++    comment = @card.comments.create! body: rich_text_embedding(25), creator: users(:david)
++    attach_image cards(:layout), 10
++    recalculate_storage
++    assert_equal 35, @board.bytes_used
++
++    comment.destroy!
++    recalculate_storage
++    assert_equal 10, @board.bytes_used
++
++    cards(:layout).destroy!
++    recalculate_storage
++    assert_equal 0, @board.bytes_used
++  end
++
++  test "forgets its total when destroyed" do
++    boards(:private).update! public_description: rich_text_embedding(20)
++    recalculate_storage
++    assert StorageTotal.exists?(owner: boards(:private))
++
++    boards(:private).destroy!
++
++    assert_not StorageTotal.exists?(owner_type: "Board", owner_id: boards(:private).id)
++  end
++
++  test "counts the files of cards moved to another board" do
++    attach_image @card, 100
++    @card.update! description: rich_text_embedding(50)
++    @card.comments.create! body: rich_text_embedding(25), creator: users(:david)
++    attach_image cards(:layout), 8
++    recalculate_storage
++
++    assert_equal 183, @board.bytes_used
++    assert_equal 0, boards(:private).bytes_used
++
++    @card.move_to boards(:private)
++    recalculate_storage
++
++    assert_equal 8, @board.bytes_used
++    assert_equal 175, boards(:private).bytes_used
++    assert_equal 183, @board.account.bytes_used
++  end
++
++  test "counts files again after the board is moved back" do
++    attach_image @card, 100
++    @card.move_to boards(:private)
++    @card.move_to @board
++    recalculate_storage
++
++    assert_equal 100, @board.bytes_used
++    assert_equal 0, boards(:private).bytes_used
++  end
++
++  test "is calculated in the background" do
++    assert_enqueued_with job: Account::RecalculateStorageJob, args: [ @board.account ] do
++      attach_image @card, 100
++    end
++
++    assert_equal 0, @board.bytes_used
++
++    recalculate_storage
++
++    assert_equal 100, @board.bytes_used
++  end
++
++  test "is up to date after all jobs ran" do
++    @card.image.attach io: file_fixture("moon.jpg").open, filename: "moon.jpg", content_type: "image/jpeg"
++    @card.update! description: rich_text_embedding(10)
++    perform_enqueued_jobs
++
++    assert_equal @card.image.blob.byte_size + 10, @board.bytes_used
++  end
++
++  test "is up to date when jobs run as changes are made" do
++    perform_enqueued_jobs do
++      Current.with_account(@board.account) do
++        attach_image @card, 100
++        @card.update! description: rich_text_embedding(10)
++        @card.comments.create! body: rich_text_embedding(1), creator: users(:david)
++      end
++    end
++
++    assert_equal 111, @board.bytes_used
++  end
++
++  test "does not miss changes that are made while it is being calculated" do
++    attach_image @card, 100
++    recalculate_storage
++
++    calculating = Board.find(@board.id)
++    change = -> { attach_image cards(:layout), 20 }
++    calculating.define_singleton_method(:calculate_bytes_used) { super().tap { change.call } }
++    calculating.recalculate_storage
++
++    assert_equal 100, @board.bytes_used
++    assert_includes StorageTotal.stale, StorageTotal.find_by!(owner: @board)
++
++    recalculate_storage
++
++    assert_equal 120, @board.bytes_used
++    assert_empty StorageTotal.stale
++  end
++
++  test "does not read the whole board to calculate" do
++    attach_image @card, 100
++    @card.update! description: rich_text_embedding(10)
++
++    queries = -> { capture_queries { @board.recalculate_storage }.size }
++    baseline = queries.call
++
++    cards(:layout).update! description: rich_text_embedding(1, 2, 3, 4, 5)
++    attach_image cards(:text), 6
++    cards(:text).comments.create! body: rich_text_embedding(7, 8), creator: users(:david)
++
++    assert_equal baseline, queries.call
++  end
++
++  private
++    def capture_queries
++      queries = []
++      callback = ->(*, payload) { queries << payload[:sql] unless payload[:name] == "SCHEMA" || payload[:cached] }
++
++      ActiveSupport::Notifications.subscribed(callback, "sql.active_record") { yield }
++
++      queries
++    end
++end
+diff --git a/test/models/storage_total_test.rb b/test/models/storage_total_test.rb
+new file mode 100644
+index 0000000..28744fc
+--- /dev/null
++++ b/test/models/storage_total_test.rb
+@@ -0,0 +1,184 @@
++require "test_helper"
++
++class StorageTotalTest < ActiveSupport::TestCase
++  setup do
++    @board = boards(:writebook)
++    @account = accounts("37s")
++  end
++
++  test "bytes for an owner without a total is zero" do
++    assert_equal 0, StorageTotal.bytes_for(@board)
++    assert_equal 0, StorageTotal.bytes_for(@account)
++  end
++
++  test "bytes for an owner is what was recorded" do
++    StorageTotal.for(@board).record 1234
++    StorageTotal.for(@account).record 5678
++
++    assert_equal 1234, StorageTotal.bytes_for(@board)
++    assert_equal 5678, StorageTotal.bytes_for(@account)
++  end
++
++  test "bytes beyond four gigabytes fit" do
++    StorageTotal.for(@board).record 50.gigabytes
++
++    assert_equal 50.gigabytes, StorageTotal.bytes_for(@board)
++  end
++
++  test "finding the total of an owner creates it once" do
++    assert_difference -> { StorageTotal.count }, +1 do
++      total = StorageTotal.for(@board)
++
++      assert_equal total, StorageTotal.for(@board)
++      assert_equal @account, total.account
++      assert_equal @board, total.owner
++    end
++  end
++
++  test "the total of an owner that is gone is not created" do
++    board = boards(:private)
++    board.delete
++
++    assert_no_difference -> { StorageTotal.count } do
++      assert_nil StorageTotal.for(board)
++    end
++  end
++
++  test "invalidating a board creates its total and moves its generation forward" do
++    assert_difference -> { StorageTotal.count }, +1 do
++      StorageTotal.invalidate @board
++    end
++
++    total = StorageTotal.find_by!(owner: @board)
++    assert_equal 1, total.generation
++    assert_equal 0, total.calculated_generation
++
++    StorageTotal.invalidate @board
++
++    assert_equal 2, total.reload.generation
++  end
++
++  test "invalidating a board that is gone creates nothing" do
++    board = boards(:private)
++    board.delete
++
++    assert_no_difference -> { StorageTotal.count } do
++      StorageTotal.invalidate board
++    end
++  end
++
++  test "a total is stale until it is calculated for its latest generation" do
++    StorageTotal.invalidate @board
++    total = StorageTotal.find_by!(owner: @board)
++    assert_includes StorageTotal.stale, total
++
++    total.record 10, generation: total.current_generation
++
++    assert_not_includes StorageTotal.stale, total
++  end
++
++  test "a change made while calculating leaves the total stale" do
++    StorageTotal.invalidate @board
++    total = StorageTotal.find_by!(owner: @board)
++
++    generation = total.current_generation
++    StorageTotal.invalidate @board
++    total.record 10, generation: generation
++
++    assert_equal 10, StorageTotal.bytes_for(@board)
++    assert_includes StorageTotal.stale, total
++  end
++
++  test "recording ignores a result calculated for an older generation" do
++    total = StorageTotal.for(@board)
++
++    total.record 20, generation: 2
++    total.record 10, generation: 1
++
++    assert_equal 20, StorageTotal.bytes_for(@board)
++    assert_equal 2, total.reload.calculated_generation
++  end
++
++  test "recording accepts a result calculated again for the same generation" do
++    total = StorageTotal.for(@board)
++
++    total.record 10, generation: 1
++    total.record 15, generation: 1
++
++    assert_equal 15, StorageTotal.bytes_for(@board)
++  end
++
++  test "totals that were never calculated are outdated" do
++    total = StorageTotal.for(@board)
++
++    assert_includes StorageTotal.outdated, total
++
++    total.record 10
++
++    assert_not_includes StorageTotal.outdated, total
++  end
++
++  test "totals that were not calculated for a long time are outdated" do
++    total = StorageTotal.for(@board)
++    total.record 10
++
++    travel StorageTotal::MAX_AGE - 1.hour do
++      assert_not_includes StorageTotal.outdated, total
++    end
++
++    travel StorageTotal::MAX_AGE + 1.hour do
++      assert_includes StorageTotal.outdated, total
++    end
++  end
++
++  test "finds the totals of boards" do
++    board_total = StorageTotal.for(@board)
++    account_total = StorageTotal.for(@account)
++
++    assert_includes StorageTotal.boards, board_total
++    assert_not_includes StorageTotal.boards, account_total
++  end
++
++  test "only one lease is given out at a time" do
++    total = StorageTotal.for(@account)
++
++    assert total.acquire_lease
++    assert_not total.acquire_lease
++    assert_not StorageTotal.find(total.id).acquire_lease
++  end
++
++  test "a lease can be taken again once it is released" do
++    total = StorageTotal.for(@account)
++    total.acquire_lease
++    total.release_lease
++
++    assert StorageTotal.find(total.id).acquire_lease
++  end
++
++  test "a lease can be taken again once it expires" do
++    total = StorageTotal.for(@account)
++    total.acquire_lease
++
++    travel StorageTotal::LEASE - 1.minute do
++      assert_not StorageTotal.find(total.id).acquire_lease
++    end
++
++    travel StorageTotal::LEASE + 1.minute do
++      assert StorageTotal.find(total.id).acquire_lease
++    end
++  end
++
++  test "leases are taken for accounts" do
++    assert StorageTotal.lease(@account)
++    assert_not StorageTotal.lease(@account)
++    assert_not_nil StorageTotal.find_by!(owner: @account).scheduled_at
++  end
++
++  test "no lease is given for accounts that are gone" do
++    account = accounts(:acme)
++    account.delete
++
++    assert_not StorageTotal.lease(account)
++    assert_not StorageTotal.exists?(owner_type: "Account", owner_id: account.id)
++  end
++end
+diff --git a/test/test_helpers/storage_test_helper.rb b/test/test_helpers/storage_test_helper.rb
+new file mode 100644
+index 0000000..e5f8c87
+--- /dev/null
++++ b/test/test_helpers/storage_test_helper.rb
+@@ -0,0 +1,22 @@
++module StorageTestHelper
++  # Uploads a file of exactly +bytes+ bytes.
++  def upload_file(bytes, filename: "file.txt")
++    ActiveStorage::Blob.create_and_upload! io: StringIO.new("x" * bytes), filename: filename, content_type: "text/plain"
++  end
++
++  # Cards accept any file as their image, and plain text spares us image processing jobs.
++  def attach_image(card, bytes)
++    card.image.attach io: StringIO.new("x" * bytes), filename: "image.txt", content_type: "text/plain"
++  end
++
++  # Rich text embedding a file of exactly +bytes+ bytes for every given size.
++  def rich_text_embedding(*bytes)
++    attachments = bytes.map { |size| ActionText::Attachment.from_attachable(upload_file(size)).to_html }
++
++    "<p>Look at this</p>#{attachments.join}"
++  end
++
++  def recalculate_storage
++    perform_enqueued_jobs only: Account::RecalculateStorageJob
++  end
++end

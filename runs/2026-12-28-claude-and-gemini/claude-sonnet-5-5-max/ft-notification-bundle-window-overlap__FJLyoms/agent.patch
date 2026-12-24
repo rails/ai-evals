@@ -1,0 +1,2173 @@
+diff --git a/app/controllers/notifications/settings_controller.rb b/app/controllers/notifications/settings_controller.rb
+index 4af896a..0dd5dac 100644
+--- a/app/controllers/notifications/settings_controller.rb
++++ b/app/controllers/notifications/settings_controller.rb
+@@ -2,4 +2,17 @@ class Notifications::SettingsController < ApplicationController
+   def show
+     @boards = Current.user.boards.alphabetically
+   end
++
++  def update
++    Current.user.settings.update!(settings_params)
++
++    redirect_to notifications_settings_path, notice: "Email settings updated"
++  rescue ActiveRecord::RecordInvalid
++    head :unprocessable_entity
++  end
++
++  private
++    def settings_params
++      params.expect(user_settings: [ :bundle_email_frequency ])
++    end
+ end
+diff --git a/app/helpers/notifications_helper.rb b/app/helpers/notifications_helper.rb
+index ed0be69..5c44dec 100644
+--- a/app/helpers/notifications_helper.rb
++++ b/app/helpers/notifications_helper.rb
+@@ -61,6 +61,19 @@ module NotificationsHelper
+     end
+   end
+ 
++  def bundle_email_frequency_options
++    User::Settings.bundle_email_frequencies.keys.map { |frequency| [ bundle_email_frequency_label(frequency), frequency ] }
++  end
++
++  def bundle_email_frequency_label(frequency)
++    case frequency
++    when "never" then "Never"
++    when "every_few_hours" then "Every 4 hours"
++    when "daily" then "Daily"
++    when "weekly" then "Weekly"
++    end
++  end
++
+   def notifications_next_page_link(page)
+     unless @page.last?
+       tag.div id: "next_page", data: { controller: "fetch-on-visible", fetch_on_visible_url_value: notifications_path(page: @page.next_param) }
+diff --git a/app/jobs/notification/bundle/deliver_job.rb b/app/jobs/notification/bundle/deliver_job.rb
+new file mode 100644
+index 0000000..6a7fef5
+--- /dev/null
++++ b/app/jobs/notification/bundle/deliver_job.rb
+@@ -0,0 +1,8 @@
++class Notification::Bundle::DeliverJob < ApplicationJob
++  discard_on ActiveJob::DeserializationError
++  retry_on ActiveRecord::Deadlocked, ActiveRecord::LockWaitTimeout, wait: :polynomially_longer
++
++  def perform(bundle)
++    bundle.deliver
++  end
++end
+diff --git a/app/jobs/notification/bundle_job.rb b/app/jobs/notification/bundle_job.rb
+new file mode 100644
+index 0000000..3a16838
+--- /dev/null
++++ b/app/jobs/notification/bundle_job.rb
+@@ -0,0 +1,8 @@
++class Notification::BundleJob < ApplicationJob
++  discard_on ActiveJob::DeserializationError
++  retry_on ActiveRecord::Deadlocked, ActiveRecord::LockWaitTimeout, wait: :polynomially_longer
++
++  def perform(notification, landed_at:)
++    notification.bundle_now(landed_at: landed_at)
++  end
++end
+diff --git a/app/mailers/notification_mailer.rb b/app/mailers/notification_mailer.rb
+new file mode 100644
+index 0000000..d6e037a
+--- /dev/null
++++ b/app/mailers/notification_mailer.rb
+@@ -0,0 +1,18 @@
++class NotificationMailer < ApplicationMailer
++  MAX_NOTIFICATIONS = 50
++
++  helper NotificationsHelper
++
++  def bundle(bundle)
++    @account = bundle.account
++    @user = bundle.user
++
++    unread = bundle.unread_notifications.preload(creator: :avatar_attachment)
++    @total = unread.count
++    @notifications = unread.limit(MAX_NOTIFICATIONS).to_a
++
++    if @notifications.any? && @user.identity
++      mail to: @user.identity.email_address, subject: "#{@total} new #{"notification".pluralize(@total)} in #{@account.name}"
++    end
++  end
++end
+diff --git a/app/models/account/data_transfer/manifest.rb b/app/models/account/data_transfer/manifest.rb
+index c3a9301..3ec0be5 100644
+--- a/app/models/account/data_transfer/manifest.rb
++++ b/app/models/account/data_transfer/manifest.rb
+@@ -52,10 +52,11 @@ class Account::DataTransfer::Manifest
+           ::Mention,
+           ::Filter,
+           ::Webhook::DelinquencyTracker,
+-          ::Event,
+-          ::Notification,
+-          ::Webhook::Delivery
++          ::Event
+         ),
++        # Bundles are email delivery state, not account data, so notifications leave theirs behind.
++        Account::DataTransfer::RecordSet.new(account: account, model: ::Notification, attributes: ::Notification.column_names - %w[ bundle_id ]),
++        record_set_for(::Webhook::Delivery),
+         Account::DataTransfer::ActiveStorage::BlobRecordSet.new(account),
+         record_set_for(::ActiveStorage::VariantRecord),
+         Account::DataTransfer::ActiveStorage::AttachmentRecordSet.new(account),
+diff --git a/app/models/notification.rb b/app/models/notification.rb
+index 1aac7ef..1a88802 100644
+--- a/app/models/notification.rb
++++ b/app/models/notification.rb
+@@ -1,5 +1,5 @@
+ class Notification < ApplicationRecord
+-  include Notification::Pushable
++  include Notification::Bundleable, Notification::Pushable
+ 
+   belongs_to :account, default: -> { user.account }
+   belongs_to :user
+diff --git a/app/models/notification/bundle.rb b/app/models/notification/bundle.rb
+new file mode 100644
+index 0000000..f2f478c
+--- /dev/null
++++ b/app/models/notification/bundle.rb
+@@ -0,0 +1,119 @@
++# A window of time in which one person's notifications are gathered into a single email.
++#
++# The window opens when the first notification lands and runs for as long as the person's
++# +bundle_email_frequency+ says. It stays open until it's delivered, so a notification that
++# arrives late (after the window nominally ended, or processed out of order) joins the window
++# that's already open instead of starting one that would overlap it.
++#
++# Everything that changes a person's bundles — collecting a notification, delivering, changing
++# the frequency — takes the lock on their settings row first, which is what guarantees they
++# never have two open at once.
++class Notification::Bundle < ApplicationRecord
++  STALE_THRESHOLD = 30.days
++
++  belongs_to :account, default: -> { user.account }
++  belongs_to :user
++  has_many :notifications, dependent: :nullify
++
++  enum :status, %w[ pending delivered skipped ].index_by(&:itself), default: :pending
++
++  scope :due, -> { pending.where(ends_at: ..Time.current) }
++  scope :stale, -> { where.not(status: :pending).where(updated_at: ...STALE_THRESHOLD.ago) }
++
++  validates :ends_at, comparison: { greater_than: :starts_at }
++  validate :not_overlap_other_bundles, if: :schedule_changed?
++
++  class << self
++    def collect(notification, landed_at: notification.updated_at)
++      if settings = notification.user.settings
++        settings.with_lock do
++          if window = settings.bundle_email_window
++            bundle = open_bundle_for(settings.user, window: window, at: landed_at)
++            notification.update_columns(bundle_id: bundle.id) unless notification.bundle_id == bundle.id
++          end
++        end
++      end
++    end
++
++    def deliver_all_later
++      due.find_each(&:deliver_later)
++    end
++
++    def cleanup(batch_size: 500, pause: 0.1)
++      while (ids = stale.limit(batch_size).ids).any?
++        Notification.where(bundle_id: ids).update_all(bundle_id: nil)
++        where(id: ids).delete_all
++        sleep pause
++      end
++    end
++
++    private
++      def open_bundle_for(user, window:, at:)
++        user.notification_bundles.pending.order(:starts_at).first || open_bundle(user, window: window, at: at)
++      end
++
++      # However late the notification is processed, the new bundle can't start before the
++      # previous one ended.
++      def open_bundle(user, window:, at:)
++        starts_at = [ at, user.notification_bundles.maximum(:ends_at) ].compact.max
++        user.notification_bundles.create!(starts_at: starts_at, ends_at: starts_at + window)
++      end
++  end
++
++  def deliver_later
++    Notification::Bundle::DeliverJob.perform_later(self)
++  end
++
++  def deliver
++    Current.with_account(account) do
++      if settings = user.settings
++        settings.with_lock { deliver_if_due }
++      else
++        skip
++      end
++    end
++  end
++
++  # Closes the window without emailing anyone. It ends now at the latest, so a window that was
++  # meant to stay open for longer can't hold up the next one. Closing only ever shortens a
++  # window, so it skips validations: it must never get in the way, whatever state we're in.
++  def skip
++    update_columns status: "skipped", ends_at: [ [ ends_at, Time.current ].min, starts_at ].max, updated_at: Time.current
++  end
++
++  def unread_notifications
++    notifications.unread.ordered.preloaded
++  end
++
++  private
++    def deliver_if_due
++      reload
++
++      if due?
++        if deliverable?
++          NotificationMailer.bundle(self).deliver_later
++          delivered!
++        else
++          skip
++        end
++      end
++    end
++
++    def due?
++      pending? && ends_at <= Time.current
++    end
++
++    def deliverable?
++      user.active? && user.identity.present? && account.active? && user.bundle_email_window.present? && notifications.unread.exists?
++    end
++
++    def schedule_changed?
++      user.present? && starts_at.present? && ends_at.present? && (new_record? || starts_at_changed? || ends_at_changed?)
++    end
++
++    def not_overlap_other_bundles
++      if user.notification_bundles.where.not(id: id).where(starts_at: ...ends_at).where.not(ends_at: ..starts_at).exists?
++        errors.add(:base, "Bundles for the same person can't overlap")
++      end
++    end
++end
+diff --git a/app/models/notification/bundleable.rb b/app/models/notification/bundleable.rb
+new file mode 100644
+index 0000000..6fbddf8
+--- /dev/null
++++ b/app/models/notification/bundleable.rb
+@@ -0,0 +1,23 @@
++module Notification::Bundleable
++  extend ActiveSupport::Concern
++
++  included do
++    belongs_to :bundle, class_name: "Notification::Bundle", optional: true
++
++    after_save_commit :bundle_later, if: :bundleable?
++  end
++
++  def bundle_later
++    Notification::BundleJob.perform_later(self, landed_at: updated_at)
++  end
++
++  def bundle_now(landed_at: updated_at)
++    Notification::Bundle.collect(self, landed_at: landed_at)
++  end
++
++  private
++    # Only new activity lands in a bundle, and only for people who want bundle emails.
++    def bundleable?
++      source_id_previously_changed? && user.bundle_email_window.present?
++    end
++end
+diff --git a/app/models/user.rb b/app/models/user.rb
+index bd4b1d5..4c24244 100644
+--- a/app/models/user.rb
++++ b/app/models/user.rb
+@@ -10,6 +10,7 @@ class User < ApplicationRecord
+ 
+   has_many :comments, inverse_of: :creator, dependent: :destroy
+   has_many :notifications, dependent: :destroy
++  has_many :notification_bundles, class_name: "Notification::Bundle", dependent: :delete_all
+ 
+   has_many :filters, foreign_key: :creator_id, inverse_of: :creator, dependent: :destroy
+   has_many :closures, dependent: :nullify
+diff --git a/app/models/user/configurable.rb b/app/models/user/configurable.rb
+index c9c5adf..33ecbc0 100644
+--- a/app/models/user/configurable.rb
++++ b/app/models/user/configurable.rb
+@@ -7,7 +7,7 @@ module User::Configurable
+ 
+     after_create :create_settings, unless: :system?
+ 
+-    delegate :timezone, to: :settings, allow_nil: true
++    delegate :timezone, :bundle_email_window, to: :settings, allow_nil: true
+   end
+ 
+   def in_time_zone(&block)
+diff --git a/app/models/user/settings.rb b/app/models/user/settings.rb
+index d83ffda..a89e411 100644
+--- a/app/models/user/settings.rb
++++ b/app/models/user/settings.rb
+@@ -1,4 +1,6 @@
+ class User::Settings < ApplicationRecord
++  include BundleEmails
++
+   belongs_to :account, default: -> { user.account }
+   belongs_to :user
+ 
+diff --git a/app/models/user/settings/bundle_emails.rb b/app/models/user/settings/bundle_emails.rb
+new file mode 100644
+index 0000000..c8f249b
+--- /dev/null
++++ b/app/models/user/settings/bundle_emails.rb
+@@ -0,0 +1,36 @@
++module User::Settings::BundleEmails
++  extend ActiveSupport::Concern
++
++  # How long a bundle stays open, counted from the first notification that lands in it.
++  BUNDLE_EMAIL_WINDOWS = {
++    "every_few_hours" => 4.hours,
++    "daily" => 1.day,
++    "weekly" => 1.week
++  }.freeze
++
++  included do
++    enum :bundle_email_frequency, %w[ never every_few_hours daily weekly ].index_by(&:itself), default: :never, validate: true
++
++    after_update :reschedule_pending_bundles, if: :saved_change_to_bundle_email_frequency?
++  end
++
++  # Nil when the person doesn't want bundle emails.
++  def bundle_email_window
++    BUNDLE_EMAIL_WINDOWS[bundle_email_frequency]
++  end
++
++  private
++    # A person's open bundle can only follow their current preference: turning emails off
++    # drops it, and any other change restarts its countdown from when it opened. Runs in the
++    # transaction that holds this settings row's lock, so it can't interleave with notifications
++    # landing in the bundle or the bundle being delivered, which take the same lock.
++    def reschedule_pending_bundles
++      user.notification_bundles.pending.find_each do |bundle|
++        if window = bundle_email_window
++          bundle.update!(ends_at: bundle.starts_at + window)
++        else
++          bundle.skip
++        end
++      end
++    end
++end
+diff --git a/app/views/mailers/notification_mailer/bundle.html.erb b/app/views/mailers/notification_mailer/bundle.html.erb
+new file mode 100644
+index 0000000..9a5baff
+--- /dev/null
++++ b/app/views/mailers/notification_mailer/bundle.html.erb
+@@ -0,0 +1,46 @@
++<tr>
++  <td>
++    <h1 class="title"><%= @total %> new <%= "notification".pluralize(@total) %></h1>
++    <p class="subtitle">Here’s what you missed in <%= link_to @account.name, landing_url(script_name: @account.slug) %>.</p>
++  </td>
++</tr>
++
++<% @notifications.group_by { |notification| notification.card.board }.each do |board, notifications| %>
++  <tr>
++    <td>
++      <hr class="notification__board-separator">
++      <h2 class="notification__board"><%= link_to board.name, board_url(board, script_name: @account.slug) %></h2>
++
++      <% notifications.each do |notification| %>
++        <% payload = notification.payload %>
++        <table class="notification">
++          <tr>
++            <td class="avatar__container"><%= mail_avatar_tag notification.creator %></td>
++            <td>
++              <p class="card__title"><%= link_to payload.title, payload.url %></p>
++              <p class="notification__details"><%= payload.body %></p>
++              <p class="notification__author"><%= notification.creator.name %><% if notification.unread_count > 1 %> · <%= notification.unread_count %> updates<% end %></p>
++            </td>
++          </tr>
++        </table>
++      <% end %>
++    </td>
++  </tr>
++<% end %>
++
++<% if @total > @notifications.size %>
++  <tr>
++    <td>
++      <p>…and <%= @total - @notifications.size %> more. <%= link_to "See them all in Fizzy", notifications_url(script_name: @account.slug) %></p>
++    </td>
++  </tr>
++<% end %>
++
++<tr>
++  <td>
++    <p class="footer">
++      You’re getting these emails <%= bundle_email_frequency_label(@user.settings.bundle_email_frequency).downcase %>.
++      <%= link_to "Change how often", notifications_settings_url(script_name: @account.slug) %>.
++    </p>
++  </td>
++</tr>
+diff --git a/app/views/mailers/notification_mailer/bundle.text.erb b/app/views/mailers/notification_mailer/bundle.text.erb
+new file mode 100644
+index 0000000..c8733b7
+--- /dev/null
++++ b/app/views/mailers/notification_mailer/bundle.text.erb
+@@ -0,0 +1,21 @@
++<%= @total %> new <%= "notification".pluralize(@total) %> in <%= @account.name %>
++
++<% @notifications.group_by { |notification| notification.card.board }.each do |board, notifications| %>
++<%= board.name %>
++<% notifications.each do |notification| %>
++<% payload = notification.payload %>
++
++* <%= payload.title %>
++  <%= payload.body %>
++  <%= notification.creator.name %><% if notification.unread_count > 1 %> · <%= notification.unread_count %> updates<% end %>
++  <%= payload.url %>
++<% end %>
++
++<% end %>
++<% if @total > @notifications.size %>
++…and <%= @total - @notifications.size %> more: <%= notifications_url(script_name: @account.slug) %>
++
++<% end %>
++--
++You’re getting these emails <%= bundle_email_frequency_label(@user.settings.bundle_email_frequency).downcase %>.
++Change how often: <%= notifications_settings_url(script_name: @account.slug) %>
+diff --git a/app/views/notifications/settings/_email.html.erb b/app/views/notifications/settings/_email.html.erb
+new file mode 100644
+index 0000000..061a13e
+--- /dev/null
++++ b/app/views/notifications/settings/_email.html.erb
+@@ -0,0 +1,10 @@
++<section class="settings__section">
++  <header>
++    <h2 class="divider">Email</h2>
++    <p class="margin-none">Get your notifications bundled into one email instead of checking in. The clock starts when your first new notification arrives.</p>
++  </header>
++
++  <%= form_with model: Current.user.settings, url: notifications_settings_path, method: :patch, data: { controller: "form" } do |form| %>
++    <%= form.select :bundle_email_frequency, bundle_email_frequency_options, {}, class: "input input--select", aria: { label: "How often to email you" }, data: { action: "change->form#submit" } %>
++  <% end %>
++</section>
+diff --git a/app/views/notifications/settings/show.html.erb b/app/views/notifications/settings/show.html.erb
+index 53cf509..a1b67ab 100644
+--- a/app/views/notifications/settings/show.html.erb
++++ b/app/views/notifications/settings/show.html.erb
+@@ -15,6 +15,7 @@
+   </div>
+ 
+   <div class="settings__panel panel shadow">
++    <%= render "notifications/settings/email" %>
+     <%= render "notifications/settings/push_notifications" %>
+     <%= render "notifications/settings/native_devices" if Fizzy.saas? %>
+   </div>
+diff --git a/config/recurring.yml b/config/recurring.yml
+index d515d38..5a12f04 100644
+--- a/config/recurring.yml
++++ b/config/recurring.yml
+@@ -9,6 +9,11 @@ production: &production
+     class: DeleteUnusedTagsJob
+     schedule: every day at 04:02
+ 
++  # Email bundles whose window has ended
++  deliver_notification_bundles:
++    command: "Notification::Bundle.deliver_all_later"
++    schedule: every 15 minutes
++
+   # Operations cleanup and backups
+   clear_solid_queue_finished_jobs:
+     command: "SolidQueue::Job.clear_finished_in_batches(sleep_between_batches: 0.3)"
+@@ -19,6 +24,9 @@ production: &production
+   cleanup_magic_links:
+     command: "MagicLink.cleanup"
+     schedule: every 4 hours
++  cleanup_notification_bundles:
++    command: "Notification::Bundle.cleanup"
++    schedule: every day at 04:12
+   cleanup_exports:
+     command: "Export.cleanup"
+     schedule: every hour at minute 20
+diff --git a/db/migrate/20261221203500_add_bundle_email_frequency_to_user_settings.rb b/db/migrate/20261221203500_add_bundle_email_frequency_to_user_settings.rb
+new file mode 100644
+index 0000000..6072466
+--- /dev/null
++++ b/db/migrate/20261221203500_add_bundle_email_frequency_to_user_settings.rb
+@@ -0,0 +1,5 @@
++class AddBundleEmailFrequencyToUserSettings < ActiveRecord::Migration[8.2]
++  def change
++    add_column :user_settings, :bundle_email_frequency, :string, null: false, default: "never"
++  end
++end
+diff --git a/db/migrate/20261221203600_create_notification_bundles.rb b/db/migrate/20261221203600_create_notification_bundles.rb
+new file mode 100644
+index 0000000..57d30d9
+--- /dev/null
++++ b/db/migrate/20261221203600_create_notification_bundles.rb
+@@ -0,0 +1,20 @@
++class CreateNotificationBundles < ActiveRecord::Migration[8.2]
++  def change
++    create_table :notification_bundles, id: :uuid do |t|
++      t.uuid :account_id, null: false
++      t.uuid :user_id, null: false
++      t.datetime :starts_at, null: false
++      t.datetime :ends_at, null: false
++      t.string :status, null: false, default: "pending"
++
++      t.timestamps
++
++      t.index :account_id
++      t.index [ :user_id, :status ]
++      t.index [ :status, :ends_at ]
++    end
++
++    add_column :notifications, :bundle_id, :uuid
++    add_index :notifications, :bundle_id
++  end
++end
+diff --git a/db/schema.rb b/db/schema.rb
+index 50950f4..2d186be 100644
+--- a/db/schema.rb
++++ b/db/schema.rb
+@@ -10,7 +10,7 @@
+ #
+ # It's strongly recommended that you check this file into your version control system.
+ 
+-ActiveRecord::Schema[8.2].define(version: 2026_07_09_120000) do
++ActiveRecord::Schema[8.2].define(version: 2026_12_21_203600) do
+   create_table "accesses", id: :uuid, charset: "utf8mb4", collation: "utf8mb4_0900_ai_ci", force: :cascade do |t|
+     t.datetime "accessed_at"
+     t.uuid "account_id", null: false
+@@ -387,9 +387,22 @@ ActiveRecord::Schema[8.2].define(version: 2026_07_09_120000) do
+     t.index ["source_type", "source_id"], name: "index_mentions_on_source"
+   end
+ 
++  create_table "notification_bundles", id: :uuid, charset: "utf8mb4", collation: "utf8mb4_0900_ai_ci", force: :cascade do |t|
++    t.uuid "account_id", null: false
++    t.datetime "created_at", null: false
++    t.datetime "ends_at", null: false
++    t.datetime "starts_at", null: false
++    t.string "status", default: "pending", null: false
++    t.datetime "updated_at", null: false
++    t.uuid "user_id", null: false
++    t.index ["account_id"], name: "index_notification_bundles_on_account_id"
++    t.index ["status", "ends_at"], name: "index_notification_bundles_on_status_and_ends_at"
++    t.index ["user_id", "status"], name: "index_notification_bundles_on_user_id_and_status"
++  end
+ 
+   create_table "notifications", id: :uuid, charset: "utf8mb4", collation: "utf8mb4_0900_ai_ci", force: :cascade do |t|
+     t.uuid "account_id", null: false
++    t.uuid "bundle_id"
+     t.uuid "card_id", null: false
+     t.datetime "created_at", null: false
+     t.uuid "creator_id"
+@@ -400,6 +413,7 @@ ActiveRecord::Schema[8.2].define(version: 2026_07_09_120000) do
+     t.datetime "updated_at", null: false
+     t.uuid "user_id", null: false
+     t.index ["account_id"], name: "index_notifications_on_account_id"
++    t.index ["bundle_id"], name: "index_notifications_on_bundle_id"
+     t.index ["creator_id"], name: "index_notifications_on_creator_id"
+     t.index ["source_type", "source_id"], name: "index_notifications_on_source"
+     t.index ["user_id", "card_id"], name: "index_notifications_on_user_id_and_card_id", unique: true
+@@ -768,6 +782,7 @@ ActiveRecord::Schema[8.2].define(version: 2026_07_09_120000) do
+ 
+   create_table "user_settings", id: :uuid, charset: "utf8mb4", collation: "utf8mb4_0900_ai_ci", force: :cascade do |t|
+     t.uuid "account_id", null: false
++    t.string "bundle_email_frequency", default: "never", null: false
+     t.datetime "created_at", null: false
+     t.string "timezone_name"
+     t.datetime "updated_at", null: false
+diff --git a/db/schema_sqlite.rb b/db/schema_sqlite.rb
+index 63e19f7..c137922 100644
+--- a/db/schema_sqlite.rb
++++ b/db/schema_sqlite.rb
+@@ -10,7 +10,7 @@
+ #
+ # It's strongly recommended that you check this file into your version control system.
+ 
+-ActiveRecord::Schema[8.2].define(version: 2026_07_09_120000) do
++ActiveRecord::Schema[8.2].define(version: 2026_12_21_203600) do
+   create_table "accesses", id: :uuid, force: :cascade do |t|
+     t.datetime "accessed_at"
+     t.uuid "account_id", null: false
+@@ -387,8 +387,22 @@ ActiveRecord::Schema[8.2].define(version: 2026_07_09_120000) do
+     t.index ["source_type", "source_id"], name: "index_mentions_on_source"
+   end
+ 
++  create_table "notification_bundles", id: :uuid, force: :cascade do |t|
++    t.uuid "account_id", null: false
++    t.datetime "created_at", null: false
++    t.datetime "ends_at", null: false
++    t.datetime "starts_at", null: false
++    t.string "status", limit: 255, default: "pending", null: false
++    t.datetime "updated_at", null: false
++    t.uuid "user_id", null: false
++    t.index ["account_id"], name: "index_notification_bundles_on_account_id"
++    t.index ["status", "ends_at"], name: "index_notification_bundles_on_status_and_ends_at"
++    t.index ["user_id", "status"], name: "index_notification_bundles_on_user_id_and_status"
++  end
++
+   create_table "notifications", id: :uuid, force: :cascade do |t|
+     t.uuid "account_id", null: false
++    t.uuid "bundle_id"
+     t.uuid "card_id", null: false
+     t.datetime "created_at", null: false
+     t.uuid "creator_id"
+@@ -399,6 +413,7 @@ ActiveRecord::Schema[8.2].define(version: 2026_07_09_120000) do
+     t.datetime "updated_at", null: false
+     t.uuid "user_id", null: false
+     t.index ["account_id"], name: "index_notifications_on_account_id"
++    t.index ["bundle_id"], name: "index_notifications_on_bundle_id"
+     t.index ["creator_id"], name: "index_notifications_on_creator_id"
+     t.index ["source_type", "source_id"], name: "index_notifications_on_source"
+     t.index ["user_id", "card_id"], name: "index_notifications_on_user_id_and_card_id", unique: true
+@@ -540,6 +555,7 @@ ActiveRecord::Schema[8.2].define(version: 2026_07_09_120000) do
+ 
+   create_table "user_settings", id: :uuid, force: :cascade do |t|
+     t.uuid "account_id", null: false
++    t.string "bundle_email_frequency", limit: 255, default: "never", null: false
+     t.datetime "created_at", null: false
+     t.string "timezone_name", limit: 255
+     t.datetime "updated_at", null: false
+diff --git a/docs/development.md b/docs/development.md
+index 0bca076..8af1573 100644
+--- a/docs/development.md
++++ b/docs/development.md
+@@ -72,6 +72,17 @@ bin/rails dev:email
+ 
+ Under the hood, this will create or remove `tmp/email-dev.txt`.
+ 
++#### Notification bundles
++
++People can choose to get their notifications bundled into one email per window of time, from their notification settings. A window opens when their first notification lands and is delivered once it closes; a recurring job (`config/recurring.yml`) checks for closed windows every 15 minutes.
++
++To try it out in development, pick a frequency in the notification settings, trigger some notifications, then close the window by moving its end into the past and delivering:
++
++```ruby
++Notification::Bundle.pending.update_all(starts_at: 1.hour.ago, ends_at: 1.minute.ago)
++Notification::Bundle.deliver_all_later
++```
++
+ ## SaaS gem
+ 
+ 37signals bundles Fizzy with [`fizzy-saas`](https://github.com/basecamp/fizzy/tree/main/saas), a companion gem that links Fizzy with our billing system and contains our production setup.
+diff --git a/test/controllers/notifications/settings_controller_test.rb b/test/controllers/notifications/settings_controller_test.rb
+index 1eeceba..900ca61 100644
+--- a/test/controllers/notifications/settings_controller_test.rb
++++ b/test/controllers/notifications/settings_controller_test.rb
+@@ -12,4 +12,85 @@ class Notifications::SettingsControllerTest < ActionDispatch::IntegrationTest
+ 
+     assert_response :success
+   end
++
++  test "show offers the email frequencies, with the current one selected" do
++    @user.settings.update!(bundle_email_frequency: :weekly)
++
++    get notifications_settings_path
++
++    assert_select "form[action=?]", notifications_settings_path do
++      assert_select "select[name=?]", "user_settings[bundle_email_frequency]" do
++        assert_select "option", count: 4
++        assert_select "option[value=never]", text: "Never"
++        assert_select "option[value=every_few_hours]", text: "Every 4 hours"
++        assert_select "option[value=daily]", text: "Daily"
++        assert_select "option[value=weekly][selected]", text: "Weekly"
++      end
++    end
++  end
++
++  test "update" do
++    assert_equal "never", @user.settings.bundle_email_frequency
++
++    patch notifications_settings_path, params: { user_settings: { bundle_email_frequency: "daily" } }
++
++    assert_redirected_to notifications_settings_path
++    assert_equal "daily", @user.settings.reload.bundle_email_frequency
++  end
++
++  test "update accepts each frequency" do
++    %w[ every_few_hours weekly never daily ].each do |frequency|
++      patch notifications_settings_path, params: { user_settings: { bundle_email_frequency: frequency } }
++
++      assert_redirected_to notifications_settings_path
++      assert_equal frequency, @user.settings.reload.bundle_email_frequency
++    end
++  end
++
++  test "update only touches the current user's settings" do
++    patch notifications_settings_path, params: { user_settings: { bundle_email_frequency: "daily", user_id: users(:kevin).id } }
++
++    assert_equal "daily", @user.settings.reload.bundle_email_frequency
++    assert_equal "never", users(:kevin).settings.reload.bundle_email_frequency
++  end
++
++  test "update ignores settings other than the email frequency" do
++    patch notifications_settings_path, params: { user_settings: { bundle_email_frequency: "daily", timezone_name: "Asia/Tokyo" } }
++
++    assert_equal "daily", @user.settings.reload.bundle_email_frequency
++    assert_nil @user.settings.timezone_name
++  end
++
++  test "update rejects an unknown frequency" do
++    @user.settings.update!(bundle_email_frequency: :weekly)
++
++    patch notifications_settings_path, params: { user_settings: { bundle_email_frequency: "hourly" } }
++
++    assert_response :unprocessable_entity
++    assert_equal "weekly", @user.settings.reload.bundle_email_frequency
++  end
++
++  test "update without settings is a bad request" do
++    patch notifications_settings_path, params: {}
++
++    assert_response :bad_request
++  end
++
++  test "turning emails off closes the open bundle" do
++    @user.settings.update!(bundle_email_frequency: :daily)
++    bundle = @user.notification_bundles.create!(starts_at: 1.hour.ago, ends_at: 23.hours.from_now)
++
++    patch notifications_settings_path, params: { user_settings: { bundle_email_frequency: "never" } }
++
++    assert bundle.reload.skipped?
++  end
++
++  test "update requires signing in" do
++    sign_out
++
++    patch notifications_settings_path, params: { user_settings: { bundle_email_frequency: "daily" } }
++
++    assert_response :redirect
++    assert_equal "never", @user.settings.reload.bundle_email_frequency
++  end
+ end
+diff --git a/test/integration/notification_bundles_test.rb b/test/integration/notification_bundles_test.rb
+new file mode 100644
+index 0000000..e115b36
+--- /dev/null
++++ b/test/integration/notification_bundles_test.rb
+@@ -0,0 +1,182 @@
++require "test_helper"
++
++class NotificationBundlesTest < ActionDispatch::IntegrationTest
++  setup do
++    @author = users(:david)
++    @recipient = users(:kevin)
++    @layout = cards(:layout)
++    @logo = cards(:logo)
++
++    @recipient.notifications.destroy_all
++    [ @layout, @logo ].each { |card| card.watch_by(@recipient) }
++
++    Current.user = @author
++  end
++
++  test "people who haven't asked for emails get none" do
++    assert @recipient.settings.never?
++
++    assert_no_difference -> { Notification::Bundle.count } do
++      comment_on @layout
++    end
++
++    assert_equal 1, @recipient.notifications.count
++    assert_no_emails { deliver_due_bundles(after: 1.year) }
++  end
++
++  test "everything that lands in a window arrives as one email once the window closes" do
++    @recipient.settings.update!(bundle_email_frequency: :daily)
++
++    comment_on @layout
++    comment_on @layout
++    comment_on @logo
++
++    bundle = @recipient.notification_bundles.sole
++    assert bundle.pending?
++    assert_equal 2, bundle.notifications.count
++
++    assert_no_emails { deliver_due_bundles(after: 23.hours) }
++    assert bundle.reload.pending?
++
++    assert_emails 1 do
++      deliver_due_bundles(after: 25.hours)
++    end
++
++    assert bundle.reload.delivered?
++
++    email = ActionMailer::Base.deliveries.last
++    assert_equal [ @recipient.identity.email_address ], email.to
++    assert_equal "2 new notifications in #{@recipient.account.name}", email.subject
++
++    body = email.text_part.body.decoded
++    assert_includes body, "RE: #{@layout.title}"
++    assert_includes body, "2 updates"
++    assert_includes body, "RE: #{@logo.title}"
++
++    assert_no_emails { deliver_due_bundles(after: 3.days) }
++  end
++
++  test "notifications that arrive late join the window that has already opened" do
++    @recipient.settings.update!(bundle_email_frequency: :every_few_hours)
++
++    comment_on @layout
++    bundle = @recipient.notification_bundles.sole
++
++    travel_to bundle.ends_at + 10.minutes do
++      comment_on @logo
++
++      assert_equal [ bundle ], @recipient.notification_bundles.to_a
++      assert_equal 2, bundle.notifications.count
++
++      assert_emails 1 do
++        deliver_due_bundles
++      end
++
++      assert_includes ActionMailer::Base.deliveries.last.subject, "2 new notifications"
++    end
++  end
++
++  test "the next notification after a delivery opens a fresh window" do
++    @recipient.settings.update!(bundle_email_frequency: :every_few_hours)
++
++    comment_on @layout
++    first = @recipient.notification_bundles.sole
++
++    travel_to first.ends_at + 1.hour do
++      deliver_due_bundles
++      assert first.reload.delivered?
++
++      comment_on @logo
++
++      second = @recipient.notification_bundles.pending.sole
++      assert_not_equal first, second
++      assert_equal Time.current, second.starts_at
++      assert_equal second.starts_at + 4.hours, second.ends_at
++    end
++  end
++
++  test "a notification that was slow to be processed doesn't open a window on top of one already delivered" do
++    @recipient.settings.update!(bundle_email_frequency: :every_few_hours)
++
++    comment_on @layout
++    first = @recipient.notification_bundles.sole
++
++    # This one lands inside the first window, but nothing gets round to bundling it until later.
++    perform_enqueued_jobs only: NotifyRecipientsJob do
++      @logo.comments.create!(body: "Have a look at this", creator: @author)
++    end
++
++    slow = @recipient.notifications.find_by!(card: @logo)
++    assert_nil slow.bundle
++    assert_operator slow.updated_at, :<, first.ends_at
++
++    travel_to first.ends_at + 1.hour do
++      deliver_due_bundles
++      assert first.reload.delivered?
++
++      perform_enqueued_jobs only: Notification::BundleJob
++    end
++
++    second = @recipient.notification_bundles.pending.sole
++    assert_equal first.ends_at, second.starts_at
++    assert_equal first.ends_at + 4.hours, second.ends_at
++    assert_equal second, slow.reload.bundle
++  end
++
++  test "turning emails off and on again doesn't hold up the next window" do
++    @recipient.settings.update!(bundle_email_frequency: :weekly)
++
++    comment_on @layout
++    weekly = @recipient.notification_bundles.sole
++
++    travel_to weekly.starts_at + 1.day do
++      @recipient.settings.update!(bundle_email_frequency: :never)
++    end
++
++    travel_to weekly.starts_at + 2.days do
++      @recipient.settings.update!(bundle_email_frequency: :daily)
++      comment_on @logo
++
++      fresh = @recipient.notification_bundles.pending.sole
++      assert_equal Time.current, fresh.starts_at
++      assert_equal Time.current + 1.day, fresh.ends_at
++    end
++
++    travel_to weekly.starts_at + 3.days + 1.minute do
++      assert_emails 1 do
++        deliver_due_bundles
++      end
++
++      assert_includes ActionMailer::Base.deliveries.last.subject, "1 new notification"
++    end
++  end
++
++  test "turning emails off before the window closes sends nothing" do
++    @recipient.settings.update!(bundle_email_frequency: :weekly)
++
++    comment_on @layout
++    bundle = @recipient.notification_bundles.sole
++
++    @recipient.settings.update!(bundle_email_frequency: :never)
++    assert bundle.reload.skipped?
++
++    assert_no_emails { deliver_due_bundles(after: 2.weeks) }
++  end
++
++  private
++    def comment_on(card)
++      perform_enqueued_jobs only: [ NotifyRecipientsJob, Notification::BundleJob ] do
++        card.comments.create!(body: "Have a look at this", creator: @author)
++      end
++    end
++
++    def deliver_due_bundles(after: nil)
++      travel_to(after.from_now) if after
++
++      perform_enqueued_jobs only: [ Notification::Bundle::DeliverJob, ActionMailer::MailDeliveryJob ] do
++        Notification::Bundle.deliver_all_later
++      end
++    ensure
++      travel_back if after
++    end
++end
+diff --git a/test/mailers/notification_mailer_test.rb b/test/mailers/notification_mailer_test.rb
+new file mode 100644
+index 0000000..5595981
+--- /dev/null
++++ b/test/mailers/notification_mailer_test.rb
+@@ -0,0 +1,173 @@
++require "test_helper"
++
++class NotificationMailerTest < ActionMailer::TestCase
++  setup do
++    @kevin = users(:kevin)
++    @kevin.settings.update!(bundle_email_frequency: :daily)
++
++    @assigned = notifications(:logo_assignment_kevin)
++    @triaged = notifications(:buy_domain_sent_back_to_triage_kevin)
++    @commented = notifications(:layout_commented_kevin)
++
++    @bundle = @kevin.notification_bundles.create!(starts_at: 1.day.ago, ends_at: Time.current)
++    [ @assigned, @triaged, @commented ].each { |notification| notification.update_columns(bundle_id: @bundle.id) }
++  end
++
++  test "bundle" do
++    email = NotificationMailer.bundle(@bundle)
++
++    assert_emails 1 do
++      email.deliver_now
++    end
++
++    assert_equal [ "kevin@37signals.com" ], email.to
++    assert_equal "3 new notifications in 37signals", email.subject
++    assert_equal 2, email.parts.size
++  end
++
++  test "bundle lists what happened, with links into the account" do
++    email = NotificationMailer.bundle(@bundle)
++
++    [ email.html_part.body.decoded, email.text_part.body.decoded ].each do |body|
++      [ @assigned, @triaged, @commented ].each do |notification|
++        payload = notification.payload
++
++        assert_includes body, payload.url
++        assert_match %r{/#{@kevin.account.slug.delete_prefix("/")}/cards/#{notification.card.number}}, body
++      end
++
++      assert_includes body, "RE: #{@commented.card.title}"
++      assert_includes body, "Moved back to Maybe? by David"
++    end
++  end
++
++  test "bundle groups notifications by board" do
++    email = NotificationMailer.bundle(@bundle)
++    html = email.html_part.body.decoded
++
++    [ @assigned, @triaged, @commented ].map { |notification| notification.card.board }.uniq.each do |board|
++      assert_equal 1, html.scan(%r{<h2 class="notification__board"><a [^>]*>#{Regexp.escape(board.name)}</a></h2>}).size, board.name
++    end
++  end
++
++  test "bundle links to the notification settings so the frequency can be changed" do
++    email = NotificationMailer.bundle(@bundle)
++
++    assert_includes email.html_part.body.decoded, "/notifications/settings"
++    assert_includes email.html_part.body.decoded, "You’re getting these emails daily."
++    assert_includes email.text_part.body.decoded, "/notifications/settings"
++  end
++
++  test "bundle only includes notifications that are still unread" do
++    @assigned.read
++
++    email = NotificationMailer.bundle(@bundle)
++
++    assert_equal "2 new notifications in 37signals", email.subject
++    assert_not_includes email.html_part.body.decoded, @assigned.payload.url
++    assert_includes email.html_part.body.decoded, @commented.payload.url
++  end
++
++  test "bundle only includes notifications that landed in its window" do
++    @triaged.update_columns(bundle_id: nil)
++
++    email = NotificationMailer.bundle(@bundle)
++
++    assert_equal "2 new notifications in 37signals", email.subject
++    assert_not_includes email.html_part.body.decoded, @triaged.payload.url
++  end
++
++  test "bundle says who it was from, and how many updates a card has had" do
++    @assigned.update_columns(unread_count: 3)
++    [ @triaged, @commented ].each { |notification| notification.update_columns(unread_count: 1) }
++
++    email = NotificationMailer.bundle(@bundle)
++
++    [ email.html_part.body.decoded, email.text_part.body.decoded ].each do |body|
++      assert_includes body, "#{@assigned.creator.name} · 3 updates"
++      assert_includes body, @triaged.creator.name
++      assert_equal 1, body.scan(/\d+ updates/).size
++    end
++  end
++
++  test "bundle with a single notification reads naturally" do
++    [ @triaged, @commented ].each(&:read)
++
++    email = NotificationMailer.bundle(@bundle)
++
++    assert_equal "1 new notification in 37signals", email.subject
++  end
++
++  test "bundle caps how many notifications it lists and links to the rest" do
++    stub_const(NotificationMailer, :MAX_NOTIFICATIONS, 2) do
++      email = NotificationMailer.bundle(@bundle)
++
++      assert_equal "3 new notifications in 37signals", email.subject
++      assert_includes email.html_part.body.decoded, "…and 1 more"
++      assert_includes email.text_part.body.decoded, "…and 1 more"
++      assert_equal 2, email.html_part.body.decoded.scan(%r{<table class="notification">}).size
++    end
++  end
++
++  test "bundle shows the most recent notifications first" do
++    @commented.update_columns(updated_at: 1.hour.ago)
++    @assigned.update_columns(updated_at: 3.hours.ago)
++    @triaged.update_columns(updated_at: 2.hours.ago)
++
++    text = NotificationMailer.bundle(@bundle).text_part.body.decoded
++
++    assert_operator text.index(@commented.payload.url), :<, text.index(@triaged.payload.url)
++    assert_operator text.index(@triaged.payload.url), :<, text.index(@assigned.payload.url)
++  end
++
++  test "bundle escapes what people wrote" do
++    @commented.card.update_columns(title: "<script>alert(1)</script>")
++    @commented.card.board.update_columns(name: "<b>Boards</b>")
++    @commented.creator.update_columns(name: "<i>David</i>")
++
++    html = NotificationMailer.bundle(@bundle).html_part.body.decoded
++
++    assert_not_includes html, "<script>"
++    assert_not_includes html, "<b>Boards</b>"
++    assert_not_includes html, "<i>David</i>"
++    assert_includes html, "RE: &lt;script&gt;alert(1)&lt;/script&gt;"
++  end
++
++  test "bundle sends nothing when nothing is left unread" do
++    [ @assigned, @triaged, @commented ].each(&:read)
++
++    assert_no_emails do
++      NotificationMailer.bundle(@bundle).deliver_now
++    end
++  end
++
++  test "bundle sends nothing to someone with no email address left" do
++    @kevin.update_columns(identity_id: nil)
++
++    assert_no_emails do
++      NotificationMailer.bundle(@bundle).deliver_now
++    end
++  end
++
++  test "bundle renders with a mention" do
++    mention = mentions(:logo_card_david_mention_by_jz)
++    david_bundle = users(:david).notification_bundles.create!(starts_at: 1.day.ago, ends_at: Time.current)
++    notifications(:logo_mentioned_david).update_columns(bundle_id: david_bundle.id)
++
++    email = NotificationMailer.bundle(david_bundle)
++
++    assert_equal [ "david@37signals.com" ], email.to
++    assert_includes email.html_part.body.decoded, "#{mention.mentioner.first_name} mentioned you"
++  end
++
++  private
++    def stub_const(mod, name, value)
++      original = mod.const_get(name)
++      mod.send(:remove_const, name)
++      mod.const_set(name, value)
++      yield
++    ensure
++      mod.send(:remove_const, name)
++      mod.const_set(name, original)
++    end
++end
+diff --git a/test/mailers/previews/notification_mailer_preview.rb b/test/mailers/previews/notification_mailer_preview.rb
+new file mode 100644
+index 0000000..955544b
+--- /dev/null
++++ b/test/mailers/previews/notification_mailer_preview.rb
+@@ -0,0 +1,12 @@
++class NotificationMailerPreview < ActionMailer::Preview
++  def bundle
++    user = User.active.joins(:notifications).merge(Notification.unread).first
++    user.settings.bundle_email_frequency = :daily
++    Current.account = user.account
++
++    bundle = Notification::Bundle.new(account: user.account, user: user, starts_at: 1.day.ago, ends_at: Time.current)
++    bundle.define_singleton_method(:unread_notifications) { user.notifications.unread.ordered.preloaded }
++
++    NotificationMailer.bundle(bundle)
++  end
++end
+diff --git a/test/models/account/export_test.rb b/test/models/account/export_test.rb
+index 9bb4bff..d64f5bf 100644
+--- a/test/models/account/export_test.rb
++++ b/test/models/account/export_test.rb
+@@ -42,6 +42,31 @@ class Account::ExportTest < ActiveSupport::TestCase
+     assert_equal "application/zip", export.file.content_type
+   end
+ 
++  test "build keeps email frequency but leaves email bundles out" do
++    kevin = users(:kevin)
++    kevin.settings.update!(bundle_email_frequency: :weekly)
++
++    notification = notifications(:logo_assignment_kevin)
++    notification.bundle_now
++    assert notification.reload.bundle.present?
++
++    export = Account::Export.create!(account: Current.account, user: users(:david))
++    export.build
++
++    assert export.completed?
++    export.file.open do |file|
++      reader = ZipFile::Reader.new(file)
++
++      exported_notification = JSON.parse(reader.read("data/notifications/#{notification.id}.json"))
++      assert_not_includes exported_notification.keys, "bundle_id"
++
++      exported_settings = JSON.parse(reader.read("data/user_settings/#{kevin.settings.id}.json"))
++      assert_equal "weekly", exported_settings["bundle_email_frequency"]
++
++      assert_empty reader.glob("data/notification_bundles/*")
++    end
++  end
++
+   test "build includes blob files in zip" do
+     blob = ActiveStorage::Blob.create_and_upload!(
+       io: file_fixture("moon.jpg").open,
+diff --git a/test/models/account/import_test.rb b/test/models/account/import_test.rb
+index c1e9c2f..6f0c704 100644
+--- a/test/models/account/import_test.rb
++++ b/test/models/account/import_test.rb
+@@ -62,6 +62,51 @@ class Account::ImportTest < ActiveSupport::TestCase
+     export_tempfile&.unlink
+   end
+ 
++  test "export and import round-trip keeps email frequency and leaves email bundles behind" do
++    source_account = accounts("37s")
++    exporter = users(:david)
++    identity = exporter.identity
++
++    kevin = users(:kevin)
++    kevin.settings.update!(bundle_email_frequency: :weekly)
++
++    notification = notifications(:logo_assignment_kevin)
++    notification.bundle_now
++    assert notification.reload.bundle.present?
++
++    notification_count = Notification.where(account: source_account).count
++
++    export = Account::Export.create!(account: source_account, user: exporter)
++    export.build
++    assert export.completed?
++
++    export_tempfile = Tempfile.new([ "export", ".zip" ])
++    export.file.open { |f| FileUtils.cp(f.path, export_tempfile.path) }
++
++    source_account.destroy!
++    assert_empty Notification::Bundle.where(user_id: kevin.id)
++
++    target_account = Account.create_with_owner(account: { name: "Import Test" }, owner: { identity: identity, name: exporter.name })
++    import = Account::Import.create!(identity: identity, account: target_account)
++    Current.set(account: target_account) do
++      import.file.attach(io: File.open(export_tempfile.path), filename: "export.zip", content_type: "application/zip")
++    end
++
++    import.check
++    assert_not import.failed?
++
++    import.process
++    assert import.completed?
++
++    assert_equal notification_count, Notification.where(account: target_account).count
++    assert_nil Notification.find(notification.id).bundle_id
++    assert_equal "weekly", User::Settings.find_by!(user_id: kevin.id).bundle_email_frequency
++    assert_empty Notification::Bundle.where(account: target_account)
++  ensure
++    export_tempfile&.close
++    export_tempfile&.unlink
++  end
++
+   test "import reconciles cards count so new cards get correct numbers" do
+     source_account = accounts("37s")
+     exporter = users(:david)
+diff --git a/test/models/account/incineratable_test.rb b/test/models/account/incineratable_test.rb
+index f0222b4..2064b3b 100644
+--- a/test/models/account/incineratable_test.rb
++++ b/test/models/account/incineratable_test.rb
+@@ -67,6 +67,8 @@ class Account::IncineratableTest < ActiveSupport::TestCase
+ 
+     # Via User
+     notification = Notification.create!(user: user, source: event, creator: user)
++    bundle = Notification::Bundle.create!(user: user, starts_at: 1.hour.ago, ends_at: 23.hours.from_now)
++    notification.update_columns(bundle_id: bundle.id)
+     filter = Filter.create!(creator: user, fields: { indexed_by: :all, sorted_by: :newest }.to_json, params_digest: SecureRandom.hex)
+ 
+     # ActiveStorage (attach image to card)
+@@ -105,6 +107,7 @@ class Account::IncineratableTest < ActiveSupport::TestCase
+     assert Card::NotNow.where(account_id: account_id).exists?
+     assert Card::ActivitySpike.where(account_id: account_id).exists?
+     assert Notification.where(account_id: account_id).exists?
++    assert Notification::Bundle.where(account_id: account_id).exists?
+     assert Filter.where(account_id: account_id).exists?
+     assert User::Settings.where(user_id: user.id).exists?
+     assert ActiveStorage::Attachment.where(account_id: account_id).exists?
+@@ -158,6 +161,7 @@ class Account::IncineratableTest < ActiveSupport::TestCase
+ 
+     # Via User
+     assert_empty Notification.where(account_id: account_id)
++    assert_empty Notification::Bundle.where(account_id: account_id)
+     assert_empty Filter.where(account_id: account_id)
+     assert_empty User::Settings.where(user_id: user_ids)
+ 
+diff --git a/test/models/notification/bundle_concurrency_test.rb b/test/models/notification/bundle_concurrency_test.rb
+new file mode 100644
+index 0000000..fc3c3ac
+--- /dev/null
++++ b/test/models/notification/bundle_concurrency_test.rb
+@@ -0,0 +1,143 @@
++require "test_helper"
++
++# Whatever the database does with concurrent writers, nobody may end up with two overlapping
++# windows. That needs real transactions on separate connections, so these tests can't run inside
++# a transactional test. Like the search tests, they build a throwaway account of their own.
++class Notification::BundleConcurrencyTest < ActiveSupport::TestCase
++  self.use_transactional_tests = false
++
++  ACCOUNT_NAME = "Bundle Concurrency"
++  EMAIL_ADDRESSES = %w[ bundle-author@example.com bundle-recipient@example.com ]
++
++  NOTIFICATIONS = 12
++
++  setup do
++    clean_up
++
++    @account = Account.create!(name: ACCOUNT_NAME, external_account_id: ActiveRecord::FixtureSet.identify("bundle_concurrency"))
++    Current.account = @account
++
++    @author = User.create!(name: "Author", account: @account, identity: Identity.create!(email_address: EMAIL_ADDRESSES.first))
++    @recipient = User.create!(name: "Recipient", account: @account, identity: Identity.create!(email_address: EMAIL_ADDRESSES.last))
++    @board = Board.create!(name: "Board", account: @account, creator: @author)
++    Current.user = @author
++
++    @notification_ids = NOTIFICATIONS.times.map do |index|
++      card = @board.cards.create!(title: "Card #{index}", status: "published", creator: @author)
++      event = Event.create!(board: @board, creator: @author, eventable: card, action: "card_published")
++
++      Notification.create!(user: @recipient, source: event, creator: @author).id
++    end
++
++    @recipient.settings.update!(bundle_email_frequency: :every_few_hours)
++  end
++
++  teardown do
++    clean_up
++  end
++
++  test "notifications landing at the same moment share one window" do
++    5.times do
++      reset
++
++      concurrently(*landings(in_groups: 4))
++
++      assert_windows_are_sound
++      assert_equal 1, @recipient.notification_bundles.count
++      assert_equal NOTIFICATIONS, @recipient.notification_bundles.sole.notifications.count
++    end
++  end
++
++  test "the same notification processed more than once at the same moment is bundled once" do
++    notification_id = @notification_ids.first
++
++    concurrently(*4.times.map { -> { landing(notification_id) } })
++
++    assert_equal 1, @recipient.notification_bundles.count
++    assert_equal [ notification_id ], @recipient.notification_bundles.sole.notifications.pluck(:id)
++  end
++
++  test "notifications landing while a window is delivered never leave overlapping windows" do
++    10.times do
++      reset
++
++      due = @recipient.notification_bundles.create!(starts_at: 5.hours.ago, ends_at: 1.hour.ago)
++
++      concurrently(*landings(in_groups: 3), -> { Notification::Bundle.find(due.id).deliver })
++
++      assert_windows_are_sound
++      assert_not due.reload.pending?
++    end
++  end
++
++  test "notifications landing while the frequency changes end up in the one window with the final length" do
++    settings_id = @recipient.settings.id
++    frequencies = %w[ daily weekly every_few_hours weekly daily every_few_hours ]
++
++    5.times do
++      reset
++
++      concurrently(*landings(in_groups: 3), -> { frequencies.each { |frequency| User::Settings.find(settings_id).update!(bundle_email_frequency: frequency) } })
++
++      assert_windows_are_sound
++
++      bundle = @recipient.notification_bundles.sole
++      assert bundle.pending?
++      assert_equal NOTIFICATIONS, bundle.notifications.count
++      assert_equal bundle.starts_at + User::Settings.find(settings_id).bundle_email_window, bundle.ends_at
++    end
++  end
++
++  private
++    # Each actor runs in a thread of its own, with a connection of its own, and they're all released
++    # at once so that they actually collide. A failure in any of them fails the test.
++    def concurrently(*actors)
++      released = false
++
++      threads = actors.map do |actor|
++        Thread.new do
++          ActiveRecord::Base.connection_pool.with_connection do
++            Thread.pass until released
++            actor.call
++          end
++        end
++      end
++
++      released = true
++      threads.each(&:value)
++    end
++
++    # Like a job would, load everything afresh.
++    def landing(notification_id)
++      Notification.find(notification_id).bundle_now(landed_at: Time.current)
++    end
++
++    def landings(in_groups:)
++      @notification_ids.each_slice((@notification_ids.size / in_groups.to_f).ceil).map do |group|
++        -> { group.each { |notification_id| landing(notification_id) } }
++      end
++    end
++
++    def reset
++      Notification::Bundle.where(user_id: @recipient.id).delete_all
++      Notification.where(user_id: @recipient.id).update_all(bundle_id: nil)
++      User::Settings.where(user_id: @recipient.id).update_all(bundle_email_frequency: "every_few_hours")
++    end
++
++    def assert_windows_are_sound
++      bundles = @recipient.notification_bundles.order(:starts_at, :ends_at).to_a
++
++      assert_operator bundles.count(&:pending?), :<=, 1, "More than one open window: #{bundles.map(&:attributes)}"
++
++      bundles.each_cons(2) do |earlier, later|
++        assert_operator later.starts_at, :>=, earlier.ends_at, "Overlapping windows: #{earlier.attributes} and #{later.attributes}"
++      end
++
++      assert_empty Notification.where(user_id: @recipient.id, bundle_id: nil), "Notifications left out of every window"
++    end
++
++    def clean_up
++      Account.find_by(name: ACCOUNT_NAME)&.destroy
++      Identity.where(email_address: EMAIL_ADDRESSES).destroy_all
++    end
++end
+diff --git a/test/models/notification/bundle_test.rb b/test/models/notification/bundle_test.rb
+new file mode 100644
+index 0000000..ec67a4a
+--- /dev/null
++++ b/test/models/notification/bundle_test.rb
+@@ -0,0 +1,536 @@
++require "test_helper"
++
++class Notification::BundleTest < ActiveSupport::TestCase
++  include ActionMailer::TestHelper
++
++  setup do
++    @kevin = users(:kevin)
++    @kevin.settings.update!(bundle_email_frequency: :every_few_hours)
++
++    @first = notifications(:logo_assignment_kevin)
++    @second = notifications(:buy_domain_sent_back_to_triage_kevin)
++    @third = notifications(:layout_commented_kevin)
++
++    @t0 = Time.utc(2026, 3, 2, 9)
++  end
++
++  # Opening and filling windows
++
++  test "the clock starts when the first notification lands" do
++    @first.bundle_now(landed_at: @t0 + 30.minutes)
++
++    bundle = @first.reload.bundle
++    assert bundle.pending?
++    assert_equal @kevin, bundle.user
++    assert_equal @kevin.account, bundle.account
++    assert_equal @t0 + 30.minutes, bundle.starts_at
++    assert_equal @t0 + 30.minutes + 4.hours, bundle.ends_at
++  end
++
++  test "the window is as long as the person's frequency says" do
++    { every_few_hours: 4.hours, daily: 1.day, weekly: 1.week }.each do |frequency, window|
++      Notification::Bundle.delete_all
++      @kevin.settings.update!(bundle_email_frequency: frequency)
++
++      @first.bundle_now(landed_at: @t0)
++
++      bundle = @first.reload.bundle
++      assert_equal @t0, bundle.starts_at, frequency
++      assert_equal @t0 + window, bundle.ends_at, frequency
++    end
++  end
++
++  test "notifications landing while the window is open join it without moving its clock" do
++    @first.bundle_now(landed_at: @t0)
++    @second.bundle_now(landed_at: @t0 + 1.hour)
++    @third.bundle_now(landed_at: @t0 + 3.hours + 59.minutes)
++
++    assert_equal 1, @kevin.notification_bundles.count
++
++    bundle = @first.reload.bundle
++    assert_equal [ bundle ], [ @second.reload.bundle, @third.reload.bundle ].uniq
++    assert_equal @t0, bundle.starts_at
++    assert_equal @t0 + 4.hours, bundle.ends_at
++    assert_equal [ @first, @second, @third ].sort_by(&:id), bundle.notifications.sort_by(&:id)
++  end
++
++  test "late notifications join the window that has already opened" do
++    @first.bundle_now(landed_at: @t0)
++
++    # The window has nominally ended but hasn't been delivered yet.
++    @second.bundle_now(landed_at: @t0 + 4.hours + 20.minutes)
++
++    # Processed late: it landed before the window opened.
++    @third.bundle_now(landed_at: @t0 - 45.minutes)
++
++    assert_equal 1, @kevin.notification_bundles.count
++
++    bundle = @first.reload.bundle
++    assert_equal bundle, @second.reload.bundle
++    assert_equal bundle, @third.reload.bundle
++    assert_equal @t0, bundle.starts_at
++    assert_equal @t0 + 4.hours, bundle.ends_at
++  end
++
++  test "a notification already in the open bundle is left alone" do
++    @first.bundle_now(landed_at: @t0)
++
++    @first.reload.expects(:update_columns).never
++    Notification::Bundle.collect(@first, landed_at: @t0 + 1.hour)
++  end
++
++  test "people who don't want bundle emails get no bundles" do
++    @kevin.settings.update!(bundle_email_frequency: :never)
++
++    assert_no_difference -> { Notification::Bundle.count } do
++      @first.bundle_now(landed_at: @t0)
++    end
++
++    assert_nil @first.reload.bundle
++  end
++
++  test "people without settings get no bundles" do
++    notification = Notification.create!(user: users(:jason), source: events(:logo_published), creator: users(:david))
++
++    assert_nil users(:jason).settings
++    assert_no_difference -> { Notification::Bundle.count } do
++      notification.bundle_now(landed_at: @t0)
++    end
++  end
++
++  test "everyone has their own bundles" do
++    users(:david).settings.update!(bundle_email_frequency: :daily)
++    david_notification = notifications(:logo_mentioned_david)
++
++    @first.bundle_now(landed_at: @t0)
++    david_notification.bundle_now(landed_at: @t0 + 1.hour)
++
++    assert_not_equal @first.reload.bundle, david_notification.reload.bundle
++    assert_equal @t0 + 4.hours, @first.bundle.ends_at
++    assert_equal @t0 + 1.hour + 1.day, david_notification.bundle.ends_at
++  end
++
++  # Delivered windows and the next one
++
++  test "once a window is delivered the next notification opens a new one" do
++    @first.bundle_now(landed_at: @t0)
++    delivered = @first.reload.bundle
++
++    travel_to @t0 + 5.hours do
++      delivered.deliver
++    end
++    assert delivered.reload.delivered?
++
++    @second.bundle_now(landed_at: @t0 + 5.hours + 10.minutes)
++
++    opened = @second.reload.bundle
++    assert_not_equal delivered, opened
++    assert opened.pending?
++    assert_equal @t0 + 5.hours + 10.minutes, opened.starts_at
++    assert_equal @first.reload.bundle, delivered
++  end
++
++  test "a notification that landed before the last window ended, but is processed after it was delivered, starts the next one when the last ended" do
++    @first.bundle_now(landed_at: @t0)
++    delivered = @first.reload.bundle
++
++    travel_to @t0 + 4.hours + 1.minute do
++      delivered.deliver
++    end
++
++    @second.bundle_now(landed_at: @t0 + 3.hours + 59.minutes)
++
++    opened = @second.reload.bundle
++    assert_not_equal delivered, opened
++    assert_equal delivered.ends_at, opened.starts_at
++    assert_equal delivered.ends_at + 4.hours, opened.ends_at
++    assert_not_overlapping @kevin
++  end
++
++  test "a notification that lands again moves into the open window" do
++    @first.bundle_now(landed_at: @t0)
++    delivered = @first.reload.bundle
++    travel_to(@t0 + 5.hours) { delivered.deliver }
++
++    @first.bundle_now(landed_at: @t0 + 6.hours)
++
++    assert_not_equal delivered, @first.reload.bundle
++    assert @first.bundle.pending?
++    assert_equal @t0 + 6.hours, @first.bundle.starts_at
++  end
++
++  test "windows never overlap, whatever order notifications land in or get delivered" do
++    random = Random.new(2026)
++    notifications = [ @first, @second, @third ]
++    now = @t0
++
++    300.times do
++      case random.rand(4)
++      when 0, 1
++        # A notification lands, possibly processed late and possibly stamped from long before.
++        landed_at = now - random.rand(0..(6 * 60)).minutes
++        travel_to(now) { notifications.sample(random: random).reload.bundle_now(landed_at: landed_at) }
++      when 2
++        now += random.rand(1..300).minutes
++      when 3
++        travel_to(now) { Notification::Bundle.due.each(&:deliver) }
++      end
++
++      assert_operator @kevin.notification_bundles.pending.count, :<=, 1
++      assert_not_overlapping @kevin
++    end
++  end
++
++  # Validations
++
++  test "windows for the same person can't overlap" do
++    @kevin.notification_bundles.create!(starts_at: @t0, ends_at: @t0 + 4.hours)
++
++    overlapping = @kevin.notification_bundles.build(starts_at: @t0 + 3.hours, ends_at: @t0 + 7.hours)
++    assert_not overlapping.valid?
++    assert_includes overlapping.errors[:base], "Bundles for the same person can't overlap"
++
++    contained = @kevin.notification_bundles.build(starts_at: @t0 + 1.hour, ends_at: @t0 + 2.hours)
++    assert_not contained.valid?
++
++    enclosing = @kevin.notification_bundles.build(starts_at: @t0 - 1.hour, ends_at: @t0 + 5.hours)
++    assert_not enclosing.valid?
++  end
++
++  test "windows can touch, and different people can overlap" do
++    @kevin.notification_bundles.create!(starts_at: @t0, ends_at: @t0 + 4.hours)
++
++    assert @kevin.notification_bundles.build(starts_at: @t0 + 4.hours, ends_at: @t0 + 8.hours).valid?
++    assert @kevin.notification_bundles.build(starts_at: @t0 - 4.hours, ends_at: @t0).valid?
++    assert users(:david).notification_bundles.build(starts_at: @t0, ends_at: @t0 + 4.hours).valid?
++  end
++
++  test "a window must end after it starts" do
++    assert_not @kevin.notification_bundles.build(starts_at: @t0, ends_at: @t0).valid?
++    assert_not @kevin.notification_bundles.build(starts_at: @t0, ends_at: @t0 - 1.hour).valid?
++  end
++
++  test "closing a window never fails, even if bundles were somehow left overlapping" do
++    first = @kevin.notification_bundles.create!(starts_at: @t0, ends_at: @t0 + 4.hours)
++    second = @kevin.notification_bundles.build(account: @kevin.account, starts_at: @t0 + 1.hour, ends_at: @t0 + 5.hours)
++    second.save!(validate: false)
++
++    assert_nothing_raised do
++      first.delivered!
++      second.skipped!
++    end
++  end
++
++  # Skipping
++
++  test "a window that's skipped ends then, so it can't hold up the next one" do
++    bundle = @kevin.notification_bundles.create!(starts_at: @t0, ends_at: @t0 + 4.hours)
++
++    travel_to @t0 + 1.hour do
++      bundle.skip
++    end
++
++    assert bundle.reload.skipped?
++    assert_equal @t0 + 1.hour, bundle.ends_at
++  end
++
++  test "skipping a window that has already ended leaves its end alone" do
++    bundle = @kevin.notification_bundles.create!(starts_at: @t0, ends_at: @t0 + 4.hours)
++
++    travel_to @t0 + 6.hours do
++      bundle.skip
++    end
++
++    assert bundle.reload.skipped?
++    assert_equal @t0 + 4.hours, bundle.ends_at
++  end
++
++  test "skipping a window the moment it opened leaves it empty, and never fails" do
++    bundle = @kevin.notification_bundles.create!(starts_at: @t0, ends_at: @t0 + 4.hours)
++
++    travel_to @t0 do
++      assert_nothing_raised { bundle.skip }
++    end
++
++    assert bundle.reload.skipped?
++    assert_equal @t0, bundle.starts_at
++    assert_equal @t0, bundle.ends_at
++  end
++
++  test "skipping never fails, even if bundles were somehow left overlapping" do
++    first = @kevin.notification_bundles.create!(starts_at: @t0, ends_at: @t0 + 4.hours)
++    second = @kevin.notification_bundles.build(account: @kevin.account, starts_at: @t0 + 1.hour, ends_at: @t0 + 5.hours)
++    second.save!(validate: false)
++
++    travel_to @t0 + 2.hours do
++      assert_nothing_raised do
++        first.skip
++        second.skip
++      end
++    end
++  end
++
++  test "turning emails off and on again doesn't hold up the next window" do
++    @kevin.settings.update!(bundle_email_frequency: :weekly)
++    @first.bundle_now(landed_at: @t0)
++    weekly = @first.reload.bundle
++    assert_equal @t0 + 1.week, weekly.ends_at
++
++    travel_to @t0 + 1.day do
++      @kevin.settings.update!(bundle_email_frequency: :never)
++    end
++
++    assert weekly.reload.skipped?
++    assert_equal @t0 + 1.day, weekly.ends_at
++
++    travel_to @t0 + 2.days do
++      @kevin.settings.update!(bundle_email_frequency: :daily)
++      @second.bundle_now(landed_at: Time.current)
++    end
++
++    fresh = @second.reload.bundle
++    assert_not_equal weekly, fresh
++    assert_equal @t0 + 2.days, fresh.starts_at
++    assert_equal @t0 + 3.days, fresh.ends_at
++    assert_not_overlapping @kevin
++  end
++
++  # Delivering
++
++  test "delivering a window emails the unread notifications in it, once" do
++    @first.bundle_now(landed_at: @t0)
++    @second.bundle_now(landed_at: @t0 + 1.hour)
++    bundle = @first.reload.bundle
++
++    travel_to @t0 + 4.hours do
++      assert_enqueued_emails 1 do
++        bundle.deliver
++      end
++
++      assert bundle.reload.delivered?
++
++      assert_no_enqueued_emails do
++        bundle.deliver
++      end
++    end
++  end
++
++  test "delivering sends the email for the window to the person" do
++    @first.bundle_now(landed_at: @t0)
++    bundle = @first.reload.bundle
++
++    travel_to @t0 + 4.hours do
++      perform_enqueued_jobs do
++        assert_emails 1 do
++          bundle.deliver
++        end
++      end
++    end
++
++    email = ActionMailer::Base.deliveries.last
++    assert_equal [ "kevin@37signals.com" ], email.to
++  end
++
++  test "a window that hasn't ended isn't delivered" do
++    @first.bundle_now(landed_at: @t0)
++    bundle = @first.reload.bundle
++
++    travel_to @t0 + 4.hours - 1.second do
++      assert_no_enqueued_emails do
++        bundle.deliver
++      end
++    end
++
++    assert bundle.reload.pending?
++  end
++
++  test "late notifications are delivered with the window they joined" do
++    @first.bundle_now(landed_at: @t0)
++    @second.bundle_now(landed_at: @t0 + 4.hours + 20.minutes)
++    bundle = @first.reload.bundle
++
++    travel_to @t0 + 4.hours + 30.minutes do
++      assert_enqueued_emails 1 do
++        bundle.deliver
++      end
++    end
++
++    assert_equal [ @first, @second ].sort_by(&:id), bundle.notifications.sort_by(&:id)
++    assert bundle.reload.delivered?
++  end
++
++  test "delivering skips windows with nothing left unread" do
++    @first.bundle_now(landed_at: @t0)
++    @second.bundle_now(landed_at: @t0 + 1.hour)
++    bundle = @first.reload.bundle
++    [ @first, @second ].each(&:read)
++
++    travel_to @t0 + 4.hours do
++      assert_no_enqueued_emails do
++        bundle.deliver
++      end
++    end
++
++    assert bundle.reload.skipped?
++  end
++
++  test "delivering skips people who turned emails off in the meantime" do
++    @first.bundle_now(landed_at: @t0)
++    bundle = @first.reload.bundle
++    @kevin.settings.update_columns(bundle_email_frequency: "never") # bypasses the callback that would have closed the bundle
++
++    travel_to @t0 + 4.hours do
++      assert_no_enqueued_emails do
++        bundle.deliver
++      end
++    end
++
++    assert bundle.reload.skipped?
++  end
++
++  test "delivering skips deactivated users" do
++    @first.bundle_now(landed_at: @t0)
++    bundle = @first.reload.bundle
++    @kevin.update_columns(active: false, identity_id: nil)
++
++    travel_to @t0 + 4.hours do
++      assert_no_enqueued_emails do
++        bundle.deliver
++      end
++    end
++
++    assert bundle.reload.skipped?
++  end
++
++  test "delivering skips cancelled accounts" do
++    @first.bundle_now(landed_at: @t0)
++    bundle = @first.reload.bundle
++    @kevin.account.cancel(initiated_by: users(:david))
++
++    travel_to @t0 + 4.hours do
++      assert_no_enqueued_emails do
++        bundle.deliver
++      end
++    end
++
++    assert bundle.reload.skipped?
++  end
++
++  test "delivering skips people whose settings are gone" do
++    bundle = users(:jason).notification_bundles.create!(starts_at: @t0, ends_at: @t0 + 4.hours)
++
++    travel_to @t0 + 4.hours do
++      assert_nothing_raised do
++        bundle.deliver
++      end
++    end
++
++    assert bundle.reload.skipped?
++  end
++
++  test "delivering enqueues the email in the account's context, wherever it's called from" do
++    @first.bundle_now(landed_at: @t0)
++    bundle = @first.reload.bundle
++    Current.account = nil
++
++    travel_to @t0 + 4.hours do
++      bundle.deliver
++    end
++
++    mail_job = enqueued_jobs.find { |job| job["job_class"] == "ActionMailer::MailDeliveryJob" }
++    assert_equal @kevin.account.to_gid.to_s, mail_job["account"].to_s
++  end
++
++  test "deliver_later enqueues a delivery job" do
++    @first.bundle_now(landed_at: @t0)
++    bundle = @first.reload.bundle
++
++    assert_enqueued_with job: Notification::Bundle::DeliverJob, args: [ bundle ] do
++      bundle.deliver_later
++    end
++  end
++
++  test "deliver_all_later only picks up windows that have ended and are still open" do
++    due = @kevin.notification_bundles.create!(starts_at: @t0 - 1.day, ends_at: @t0 - 20.hours)
++    @kevin.notification_bundles.create!(starts_at: @t0 - 10.hours, ends_at: @t0 - 6.hours).delivered!
++    @kevin.notification_bundles.create!(starts_at: @t0 - 5.hours, ends_at: @t0 - 3.hours).skipped!
++    users(:david).notification_bundles.create!(starts_at: @t0 - 1.hour, ends_at: @t0 + 3.hours)
++
++    travel_to @t0 do
++      assert_enqueued_jobs 1, only: Notification::Bundle::DeliverJob do
++        Notification::Bundle.deliver_all_later
++      end
++
++      assert_enqueued_with job: Notification::Bundle::DeliverJob, args: [ due ]
++    end
++  end
++
++  # Housekeeping
++
++  test "cleanup removes old closed windows, not open or recent ones" do
++    old_delivered = @kevin.notification_bundles.create!(starts_at: 50.days.ago, ends_at: 49.days.ago).tap(&:delivered!)
++    old_skipped = @kevin.notification_bundles.create!(starts_at: 45.days.ago, ends_at: 44.days.ago).tap(&:skipped!)
++    old_pending = @kevin.notification_bundles.create!(starts_at: 40.days.ago, ends_at: 39.days.ago)
++    recent = @kevin.notification_bundles.create!(starts_at: 2.days.ago, ends_at: 1.day.ago).tap(&:delivered!)
++
++    [ old_delivered, old_skipped, old_pending ].each { |bundle| bundle.update_columns(updated_at: 35.days.ago) }
++
++    Notification::Bundle.cleanup(pause: 0)
++
++    assert_not Notification::Bundle.exists?(old_delivered.id)
++    assert_not Notification::Bundle.exists?(old_skipped.id)
++    assert Notification::Bundle.exists?(old_pending.id)
++    assert Notification::Bundle.exists?(recent.id)
++  end
++
++  test "cleanup lets go of the notifications of the windows it removes" do
++    @first.bundle_now(landed_at: @t0 - 50.days)
++    @second.bundle_now(landed_at: @t0 - 50.days)
++    stale = @first.reload.bundle
++    assert_equal stale, @second.reload.bundle
++
++    stale.delivered!
++    stale.update_columns(updated_at: 35.days.ago)
++
++    @third.bundle_now(landed_at: @t0)
++    still_open = @third.reload.bundle
++    assert_not_equal stale, still_open
++
++    older = @kevin.notification_bundles.create!(starts_at: 60.days.ago, ends_at: 59.days.ago).tap(&:skipped!)
++    older.update_columns(updated_at: 36.days.ago)
++
++    Notification::Bundle.cleanup(batch_size: 1, pause: 0)
++
++    assert_not Notification::Bundle.exists?(older.id)
++    assert_not Notification::Bundle.exists?(stale.id)
++    assert_nil @first.reload.bundle_id
++    assert_nil @second.reload.bundle_id
++    assert_equal still_open, @third.reload.bundle
++  end
++
++  test "destroying a bundle detaches its notifications" do
++    @first.bundle_now(landed_at: @t0)
++    bundle = @first.reload.bundle
++
++    bundle.destroy
++
++    assert_nil @first.reload.bundle_id
++  end
++
++  test "destroying a user removes their bundles" do
++    @first.bundle_now(landed_at: @t0)
++
++    assert_difference -> { Notification::Bundle.count }, -1 do
++      @kevin.destroy
++    end
++  end
++
++  private
++    def assert_not_overlapping(user)
++      bundles = user.notification_bundles.order(:starts_at).to_a
++
++      bundles.each_cons(2) do |earlier, later|
++        assert_operator earlier.ends_at, :<=, later.starts_at, "#{earlier.starts_at}..#{earlier.ends_at} overlaps #{later.starts_at}..#{later.ends_at}"
++      end
++    end
++end
+diff --git a/test/models/notification/bundleable_test.rb b/test/models/notification/bundleable_test.rb
+new file mode 100644
+index 0000000..2ca254f
+--- /dev/null
++++ b/test/models/notification/bundleable_test.rb
+@@ -0,0 +1,100 @@
++require "test_helper"
++
++class Notification::BundleableTest < ActiveSupport::TestCase
++  include ActionMailer::TestHelper
++
++  setup do
++    @user = users(:jz)
++    @user.settings.update!(bundle_email_frequency: :daily)
++  end
++
++  test "a new notification is bundled later for people who want bundle emails" do
++    assert_enqueued_with job: Notification::BundleJob do
++      @user.notifications.create!(source: events(:layout_published), creator: users(:david))
++    end
++  end
++
++  test "new activity on an existing notification is bundled later too" do
++    users(:kevin).settings.update!(bundle_email_frequency: :daily)
++    notification = notifications(:layout_commented_kevin)
++
++    assert_enqueued_with job: Notification::BundleJob do
++      notification.update!(source: events(:layout_published), read_at: nil, unread_count: notification.unread_count + 1)
++    end
++  end
++
++  test "nothing is bundled for people who don't want bundle emails" do
++    @user.settings.update!(bundle_email_frequency: :never)
++
++    assert_no_enqueued_jobs only: Notification::BundleJob do
++      @user.notifications.create!(source: events(:layout_published), creator: users(:david))
++    end
++  end
++
++  test "nothing is bundled for people without settings" do
++    assert_nil users(:jason).settings
++
++    assert_no_enqueued_jobs only: Notification::BundleJob do
++      users(:jason).notifications.create!(source: events(:layout_published), creator: users(:david))
++    end
++  end
++
++  test "reading and unreading don't land anything new" do
++    notification = @user.notifications.create!(source: events(:layout_published), creator: users(:david))
++
++    assert_no_enqueued_jobs only: Notification::BundleJob do
++      notification.read
++      notification.unread
++      notification.update!(unread_count: 5)
++    end
++  end
++
++  test "the bundle job collects the notification as of when it landed, however late it runs" do
++    landed_at = Time.utc(2026, 3, 2, 9)
++    notification = travel_to(landed_at) do
++      @user.notifications.create!(source: events(:layout_published), creator: users(:david))
++    end
++
++    travel_to landed_at + 45.minutes do
++      perform_enqueued_jobs only: Notification::BundleJob
++    end
++
++    bundle = notification.reload.bundle
++    assert bundle.pending?
++    assert_equal landed_at, bundle.starts_at
++    assert_equal landed_at + 1.day, bundle.ends_at
++  end
++
++  test "the bundle job leaves the notification out if the person stopped wanting emails meanwhile" do
++    notification = @user.notifications.create!(source: events(:layout_published), creator: users(:david))
++    @user.settings.update!(bundle_email_frequency: :never)
++
++    assert_no_difference -> { Notification::Bundle.count } do
++      perform_enqueued_jobs only: Notification::BundleJob
++    end
++
++    assert_nil notification.reload.bundle
++  end
++
++  test "the bundle job is dropped if the notification is gone" do
++    notification = @user.notifications.create!(source: events(:layout_published), creator: users(:david))
++    notification.destroy
++
++    assert_nothing_raised do
++      perform_enqueued_jobs only: Notification::BundleJob
++    end
++  end
++
++  test "a bundle job that runs out of order joins the window another notification already opened" do
++    landed_first = @user.notifications.create!(source: events(:layout_published), creator: users(:david))
++    landed_second = @user.notifications.create!(source: events(:text_published), creator: users(:kevin))
++    clear_enqueued_jobs
++
++    Notification::BundleJob.perform_now(landed_second, landed_at: Time.utc(2026, 3, 2, 11))
++    Notification::BundleJob.perform_now(landed_first, landed_at: Time.utc(2026, 3, 2, 10))
++
++    assert_equal 1, @user.notification_bundles.count
++    assert_equal landed_second.reload.bundle, landed_first.reload.bundle
++    assert_equal Time.utc(2026, 3, 2, 11), landed_first.bundle.starts_at
++  end
++end
+diff --git a/test/models/user/settings_test.rb b/test/models/user/settings_test.rb
+new file mode 100644
+index 0000000..72cbecd
+--- /dev/null
++++ b/test/models/user/settings_test.rb
+@@ -0,0 +1,118 @@
++require "test_helper"
++
++class User::SettingsTest < ActiveSupport::TestCase
++  setup do
++    @settings = users(:kevin).settings
++  end
++
++  test "bundle emails are off by default" do
++    assert_equal "never", @settings.bundle_email_frequency
++    assert @settings.never?
++    assert_nil @settings.bundle_email_window
++  end
++
++  test "bundle email frequency is one of never, every_few_hours, daily or weekly" do
++    assert_equal %w[ never every_few_hours daily weekly ], User::Settings.bundle_email_frequencies.keys
++
++    User::Settings.bundle_email_frequencies.each_key do |frequency|
++      @settings.update!(bundle_email_frequency: frequency)
++
++      assert_equal frequency, @settings.reload.bundle_email_frequency
++    end
++  end
++
++  test "bundle email frequency rejects anything else" do
++    @settings.bundle_email_frequency = "hourly"
++
++    assert_not @settings.valid?
++    assert_not @settings.save
++    assert_equal "never", @settings.reload.bundle_email_frequency
++  end
++
++  test "bundle email window follows the frequency" do
++    @settings.update!(bundle_email_frequency: :every_few_hours)
++    assert_equal 4.hours, @settings.bundle_email_window
++
++    @settings.update!(bundle_email_frequency: :daily)
++    assert_equal 1.day, @settings.bundle_email_window
++
++    @settings.update!(bundle_email_frequency: :weekly)
++    assert_equal 1.week, @settings.bundle_email_window
++
++    @settings.update!(bundle_email_frequency: :never)
++    assert_nil @settings.bundle_email_window
++  end
++
++  test "users expose their bundle email window, if they have settings" do
++    users(:kevin).settings.update!(bundle_email_frequency: :daily)
++
++    assert_equal 1.day, users(:kevin).reload.bundle_email_window
++    assert_nil users(:jason).bundle_email_window
++  end
++
++  test "changing frequency restarts the countdown of the open bundle from when it opened" do
++    @settings.update!(bundle_email_frequency: :weekly)
++    bundle = open_bundle_for(users(:kevin), starts_at: Time.utc(2026, 3, 2, 9))
++    assert_equal Time.utc(2026, 3, 9, 9), bundle.ends_at
++
++    @settings.update!(bundle_email_frequency: :every_few_hours)
++    assert_equal Time.utc(2026, 3, 2, 13), bundle.reload.ends_at
++    assert_equal Time.utc(2026, 3, 2, 9), bundle.starts_at
++    assert bundle.pending?
++
++    @settings.update!(bundle_email_frequency: :daily)
++    assert_equal Time.utc(2026, 3, 3, 9), bundle.reload.ends_at
++  end
++
++  test "turning emails off drops the open bundle but leaves delivered ones alone" do
++    @settings.update!(bundle_email_frequency: :daily)
++    delivered = open_bundle_for(users(:kevin), starts_at: 3.days.ago).tap(&:delivered!)
++    pending = open_bundle_for(users(:kevin), starts_at: 1.hour.ago)
++
++    @settings.update!(bundle_email_frequency: :never)
++
++    assert pending.reload.skipped?
++    assert delivered.reload.delivered?
++    assert_empty users(:kevin).notification_bundles.pending
++  end
++
++  test "turning emails off closes the open bundle now, rather than when it was due to end" do
++    @settings.update!(bundle_email_frequency: :weekly)
++    bundle = open_bundle_for(users(:kevin), starts_at: Time.utc(2026, 3, 2, 9))
++    assert_equal Time.utc(2026, 3, 9, 9), bundle.ends_at
++
++    travel_to Time.utc(2026, 3, 3, 9) do
++      @settings.update!(bundle_email_frequency: :never)
++    end
++
++    assert bundle.reload.skipped?
++    assert_equal Time.utc(2026, 3, 3, 9), bundle.ends_at
++  end
++
++  test "turning emails off leaves the end of a window that was already due alone" do
++    @settings.update!(bundle_email_frequency: :daily)
++    bundle = open_bundle_for(users(:kevin), starts_at: Time.utc(2026, 3, 2, 9))
++
++    travel_to Time.utc(2026, 3, 5, 9) do
++      @settings.update!(bundle_email_frequency: :never)
++    end
++
++    assert bundle.reload.skipped?
++    assert_equal Time.utc(2026, 3, 3, 9), bundle.ends_at
++  end
++
++  test "other settings changes leave the open bundle alone" do
++    @settings.update!(bundle_email_frequency: :daily)
++    bundle = open_bundle_for(users(:kevin), starts_at: 1.hour.ago)
++
++    assert_no_changes -> { bundle.reload.attributes } do
++      @settings.update!(timezone_name: "America/Chicago")
++    end
++  end
++
++  private
++    def open_bundle_for(user, starts_at:)
++      window = user.bundle_email_window || 1.day
++      user.notification_bundles.create!(starts_at: starts_at, ends_at: starts_at + window)
++    end
++end

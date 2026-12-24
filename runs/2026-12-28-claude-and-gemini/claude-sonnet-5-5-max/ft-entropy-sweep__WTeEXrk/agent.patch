@@ -1,0 +1,168 @@
+diff --git a/app/jobs/card/auto_postpone_due_job.rb b/app/jobs/card/auto_postpone_due_job.rb
+new file mode 100644
+index 0000000..69c8a0b
+--- /dev/null
++++ b/app/jobs/card/auto_postpone_due_job.rb
+@@ -0,0 +1,13 @@
++class Card::AutoPostponeDueJob < ApplicationJob
++  queue_as :backend
++
++  # A sweep that overruns its hour makes the next scheduled one redundant, not a second writer
++  # competing for the same cards. Solid Queue releases the lock when a sweep finishes or fails;
++  # the duration is only a safety net for a lost release, so it should outlast any sweep we expect.
++  # Should two sweeps overlap anyway, Card.auto_postpone_if_due keeps them from postponing a card twice.
++  limits_concurrency to: 1, key: "sweep", duration: 2.hours, on_conflict: :discard
++
++  def perform
++    Card.auto_postpone_all_due
++  end
++end
+diff --git a/app/models/card/entropic.rb b/app/models/card/entropic.rb
+index ebaad78..7b16aaa 100644
+--- a/app/models/card/entropic.rb
++++ b/app/models/card/entropic.rb
+@@ -24,9 +24,24 @@ module Card::Entropic
+   end
+ 
+   class_methods do
++    # Due cards are collected in a single unordered pass instead of with +find_each+. Batching
++    # orders by the UUID primary key, so SQLite walks the primary key index and fetches every card
++    # by rowid: one random read per card whenever rows weren't inserted in id order (imported
++    # accounts, for example), and far more reads than the table has pages once it outgrows the
++    # page cache. Without an ordering SQLite is free to read the table front to back.
++    #
++    # Collecting the ids up front means a card can change before its turn comes, and an overlapping
++    # run can get to it first. +auto_postpone_if_due+ looks again, so neither postpones it twice.
+     def auto_postpone_all_due
+-      due_to_be_postponed.find_each do |card|
+-        card.auto_postpone(user: card.account.system_user)
++      due_to_be_postponed.ids.each do |id|
++        auto_postpone_if_due(id)
++      end
++    end
++
++    def auto_postpone_if_due(id)
++      transaction do
++        card = lock.find_by(id: id)
++        card.auto_postpone(user: card.account.system_user) if card && due_to_be_postponed.exists?(id)
+       end
+     end
+   end
+diff --git a/config/recurring.yml b/config/recurring.yml
+index 894c57b..ec5c2ad 100644
+--- a/config/recurring.yml
++++ b/config/recurring.yml
+@@ -8,7 +8,7 @@ production: &production
+ 
+   # Application cleanup
+   auto_postpone_all_due:
+-    command: "Card.auto_postpone_all_due"
++    class: "Card::AutoPostponeDueJob"
+     schedule: every hour at minute 50
+   delete_unused_tags:
+     class: DeleteUnusedTagsJob
+diff --git a/test/jobs/card/auto_postpone_due_job_test.rb b/test/jobs/card/auto_postpone_due_job_test.rb
+new file mode 100644
+index 0000000..26104c3
+--- /dev/null
++++ b/test/jobs/card/auto_postpone_due_job_test.rb
+@@ -0,0 +1,37 @@
++require "test_helper"
++
++class Card::AutoPostponeDueJobTest < ActiveJob::TestCase
++  test "postpones the cards that are due and leaves the rest" do
++    entropies(:writebook_board).destroy
++    cards(:logo).update!(last_active_at: 1.day.ago - entropies("37s_account").auto_postpone_period)
++    cards(:shipping).update!(last_active_at: 1.day.from_now - entropies("37s_account").auto_postpone_period)
++
++    Card::AutoPostponeDueJob.perform_now
++
++    assert cards(:logo).reload.postponed?
++    assert_equal accounts("37s").system_user, cards(:logo).postponed_by
++    assert_not cards(:shipping).reload.postponed?
++  end
++
++  test "job queued to backend queue" do
++    assert_equal "backend", Card::AutoPostponeDueJob.new.queue_name
++  end
++
++  # limits_concurrency is enforced by Solid Queue, not by the test adapter, so this
++  # pins down how the job is declared.
++  test "only one sweep runs at a time and a scheduled run that finds one in progress is dropped" do
++    assert_equal 1, Card::AutoPostponeDueJob.concurrency_limit
++    assert_equal :discard, Card::AutoPostponeDueJob.concurrency_on_conflict
++  end
++
++  test "the lock held by a sweep outlives the interval between scheduled runs" do
++    assert_operator Card::AutoPostponeDueJob.concurrency_duration, :>=, 1.hour
++  end
++
++  test "the sweep is the one that recurring.yml schedules" do
++    recurring = ActiveSupport::ConfigurationFile.parse(Rails.root.join("config/recurring.yml"))
++
++    assert_equal "Card::AutoPostponeDueJob", recurring.dig("production", "auto_postpone_all_due", "class")
++    assert Card::AutoPostponeDueJob < ApplicationJob
++  end
++end
+diff --git a/test/models/card/entropic_test.rb b/test/models/card/entropic_test.rb
+index 848cfa7..e3259f2 100644
+--- a/test/models/card/entropic_test.rb
++++ b/test/models/card/entropic_test.rb
+@@ -85,4 +85,57 @@ class Card::EntropicTest < ActiveSupport::TestCase
+ 
+     assert_equal(cards(:logo, :radio).to_set, Card.postponing_soon.to_set)
+   end
++
++  test "auto postpone all due selects the due cards in one query that doesn't order by primary key" do
++    entropies(:writebook_board).destroy
++    cards(:logo, :layout, :text).each do |card|
++      card.update!(last_active_at: 1.day.ago - entropies("37s_account").auto_postpone_period)
++    end
++
++    selections = []
++    subscriber = ->(*, payload) do
++      sql = payload[:sql].delete('`"')
++      selections << sql if sql.match?(/\ASELECT cards\.(id|\*) FROM cards INNER JOIN boards/)
++    end
++
++    ActiveSupport::Notifications.subscribed(subscriber, "sql.active_record") do
++      Card.auto_postpone_all_due
++    end
++
++    assert_equal 1, selections.size
++    assert_no_match(/ORDER BY/i, selections.first)
++    assert cards(:logo, :layout, :text).all? { |card| card.reload.postponed? }
++  end
++
++  test "auto postpone if due leaves alone a card that was touched after it was selected" do
++    cards(:logo).update!(last_active_at: 1.day.ago - entropies(:writebook_board).auto_postpone_period)
++
++    selected = Card.due_to_be_postponed.ids
++    assert_includes selected, cards(:logo).id
++
++    cards(:logo).touch_last_active_at
++
++    assert_no_difference -> { Card.postponed.count } do
++      selected.each { |id| Card.auto_postpone_if_due(id) }
++    end
++    assert_not cards(:logo).reload.postponed?
++  end
++
++  test "auto postpone if due doesn't postpone a card a second time when a stale run catches up" do
++    cards(:logo).update!(last_active_at: 1.day.ago - entropies(:writebook_board).auto_postpone_period)
++    selected = Card.due_to_be_postponed.ids
++
++    Card.auto_postpone_all_due
++
++    assert_no_difference -> { cards(:logo).events.where(action: "card_auto_postponed").count } do
++      selected.each { |id| Card.auto_postpone_if_due(id) }
++    end
++    assert_equal 1, cards(:logo).events.where(action: "card_auto_postponed").count
++  end
++
++  test "auto postpone if due ignores cards that no longer exist" do
++    assert_nothing_raised do
++      Card.auto_postpone_if_due(ActiveRecord::Type::Uuid.generate)
++    end
++  end
+ end
