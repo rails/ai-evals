@@ -1,0 +1,1114 @@
+diff --git a/app/controllers/bots_controller.rb b/app/controllers/bots_controller.rb
+index 7d846f2..ca643c4 100644
+--- a/app/controllers/bots_controller.rb
++++ b/app/controllers/bots_controller.rb
+@@ -30,6 +30,7 @@ class BotsController < ApplicationController
+       @bot.touch if bot_params[:avatar].present?
+       redirect_to bots_url
+     else
++      no_store
+       render :edit, status: :unprocessable_content
+     end
+   end
+@@ -58,6 +59,6 @@ class BotsController < ApplicationController
+     end
+ 
+     def bot_params
+-      params.require(:bot).permit(:name, :avatar)
++      params.require(:bot).permit(:name, :avatar, :webhook_url)
+     end
+ end
+diff --git a/app/jobs/webhook/deliver_job.rb b/app/jobs/webhook/deliver_job.rb
+new file mode 100644
+index 0000000..a9b9601
+--- /dev/null
++++ b/app/jobs/webhook/deliver_job.rb
+@@ -0,0 +1,7 @@
++class Webhook::DeliverJob < ApplicationJob
++  discard_on ActiveJob::DeserializationError
++
++  def perform(webhook, message)
++    webhook.deliver(message)
++  end
++end
+diff --git a/app/models/message/mentionee.rb b/app/models/message/mentionee.rb
+index c109f9c..e80fc9d 100644
+--- a/app/models/message/mentionee.rb
++++ b/app/models/message/mentionee.rb
+@@ -5,6 +5,23 @@ module Message::Mentionee
+     room.users.where(id: mentioned_users.map(&:id))
+   end
+ 
++  def plain_text_body_without_mention(user)
++    return plain_text_body unless body.body
++
++    fragment = body.body.fragment.replace(ActionText::Attachment.tag_name) do |node|
++      attachment = ActionText::Attachment.from_node(node)
++
++      if attachment.attachable == user
++        collapse_adjacent_mention_space(node)
++        ""
++      else
++        attachment.to_plain_text
++      end
++    end
++
++    fragment.to_plain_text.gsub(/\A[[:space:]]+|[[:space:]]+\z/, "")
++  end
++
+   private
+     def mentioned_users
+       if body.body
+@@ -13,4 +30,16 @@ module Message::Mentionee
+         []
+       end
+     end
++
++    def collapse_adjacent_mention_space(node)
++      previous_sibling = node.previous_sibling
++      while previous_sibling&.text? && previous_sibling.content.empty?
++        previous_sibling = previous_sibling.previous_sibling
++      end
++
++      if previous_sibling&.text? && previous_sibling.content.match?(/[ \u00A0]\z/) &&
++         node.next_sibling&.text? && node.next_sibling.content.match?(/\A[ \u00A0]/)
++        node.next_sibling.content = node.next_sibling.content.sub(/\A[ \u00A0]/, "")
++      end
++    end
+ end
+diff --git a/app/models/room.rb b/app/models/room.rb
+index 20865fc..87e07ce 100644
+--- a/app/models/room.rb
++++ b/app/models/room.rb
+@@ -48,6 +48,7 @@ class Room < ApplicationRecord
+   def receive(message)
+     unread_memberships(message)
+     push_later(message)
++    deliver_webhooks_later(message)
+   end
+ 
+   def open?
+@@ -83,4 +84,15 @@ class Room < ApplicationRecord
+     def push_later(message)
+       Room::PushMessageJob.perform_later(self, message)
+     end
++
++    def deliver_webhooks_later(message)
++      return if message.creator.bot?
++
++      mentioned_bot_ids = message.mentionees.active.bot.pluck(:id)
++      return if mentioned_bot_ids.empty?
++
++      Webhook.where(user_id: mentioned_bot_ids).find_each do |webhook|
++        webhook.deliver_later(message)
++      end
++    end
+ end
+diff --git a/app/models/user.rb b/app/models/user.rb
+index e7ead0b..53973d5 100644
+--- a/app/models/user.rb
++++ b/app/models/user.rb
+@@ -42,6 +42,7 @@ class User < ApplicationRecord
+       push_subscriptions.delete_all
+       searches.delete_all
+       sessions.delete_all
++      webhook&.destroy
+ 
+       update! status: :deactivated, email_address: deactived_email_address, bot_token: nil
+     end
+diff --git a/app/models/user/bot.rb b/app/models/user/bot.rb
+index 563df2a..6bff3fd 100644
+--- a/app/models/user/bot.rb
++++ b/app/models/user/bot.rb
+@@ -4,6 +4,7 @@ module User::Bot
+   included do
+     belongs_to :creator, class_name: "User", optional: true
+     has_many :created_bots, class_name: "User", foreign_key: :creator_id
++    has_one :webhook, dependent: :destroy, autosave: true
+ 
+     before_create :set_bot_token, if: :bot?
+ 
+@@ -33,6 +34,24 @@ module User::Bot
+     update!(bot_token: generate_bot_token) if bot?
+   end
+ 
++  def webhook_url
++    webhook&.url unless webhook&.marked_for_destruction?
++  end
++
++  def webhook_url=(value)
++    url = value.to_s.strip.presence
++
++    if url.present?
++      if webhook&.marked_for_destruction?
++        build_webhook(url: url)
++      else
++        (webhook || build_webhook).url = url
++      end
++    elsif webhook
++      webhook.mark_for_destruction
++    end
++  end
++
+   private
+     def set_bot_token
+       self.bot_token ||= generate_bot_token
+diff --git a/app/models/webhook.rb b/app/models/webhook.rb
+new file mode 100644
+index 0000000..a24b96b
+--- /dev/null
++++ b/app/models/webhook.rb
+@@ -0,0 +1,149 @@
++require "net/http"
++
++class Webhook < ApplicationRecord
++  OPEN_TIMEOUT = 5
++  READ_TIMEOUT = 10
++  MAX_RESPONSE_BYTES = 1.megabyte
++  ALLOWED_REPLY_CONTENT_TYPES = %w[ text/plain text/html ].freeze
++  NETWORK_ERRORS = [
++    Net::OpenTimeout,
++    Net::ReadTimeout,
++    Timeout::Error,
++    SocketError,
++    Errno::ECONNREFUSED,
++    Errno::ECONNRESET,
++    Errno::EHOSTUNREACH,
++    Errno::ENETUNREACH,
++    EOFError,
++    IOError,
++    OpenSSL::SSL::SSLError,
++    Net::ProtocolError,
++    URI::InvalidURIError
++  ].freeze
++
++  belongs_to :user
++
++  validates :url, presence: true
++  validate :validate_url_format
++
++  def deliver_later(message)
++    Webhook::DeliverJob.perform_later(self, message)
++  end
++
++  def deliver(message)
++    return unless deliverable_for?(message)
++
++    post_payload(payload_for(message)) do |response|
++      handle_response(response, message)
++    end
++  rescue *NETWORK_ERRORS => e
++    Rails.logger.warn "Failed to deliver webhook #{id} for message #{message.id}: #{e.class} #{e.message}"
++  end
++
++  def payload_for(message)
++    {
++      event: "mention",
++      author: {
++        id: message.creator.id,
++        name: message.creator.name
++      },
++      room: {
++        id: message.room.id,
++        name: room_name_for(message.room),
++        reply_to: routes.room_bot_messages_path(message.room, user.bot_key)
++      },
++      message: {
++        id: message.id,
++        body: {
++          text: message.plain_text_body_without_mention(user),
++          html: message.body.body&.to_html.to_s
++        },
++        link: routes.room_at_message_path(message.room, message)
++      }
++    }
++  end
++
++  private
++    def validate_url_format
++      return if url.blank?
++
++      uri = URI.parse(url)
++      errors.add(:url, "is invalid") unless uri.is_a?(URI::HTTP) && uri.host.present?
++    rescue URI::InvalidURIError
++      errors.add(:url, "is invalid")
++    end
++
++    def deliverable_for?(message)
++      user.active? && user.bot? && user.bot_key.present? && user.rooms.exists?(message.room_id)
++    end
++
++    def post_payload(payload, &block)
++      uri = URI.parse(url)
++      request = Net::HTTP::Post.new(uri)
++      request["Content-Type"] = "application/json"
++      request.body = payload.to_json
++
++      Net::HTTP.start(uri.host, uri.port, use_ssl: uri.scheme == "https", open_timeout: OPEN_TIMEOUT, read_timeout: READ_TIMEOUT) do |http|
++        http.request(request, &block)
++      end
++    end
++
++    def handle_response(response, message)
++      return unless response.is_a?(Net::HTTPOK)
++      return unless response.content_type.in?(ALLOWED_REPLY_CONTENT_TYPES)
++
++      raw_body = read_bounded_body(response)
++      return if raw_body.nil?
++
++      decoded_body = decode_response_body(raw_body, response.type_params["charset"])
++      return if decoded_body.blank?
++
++      reply_body = format_reply_body(decoded_body, response.content_type)
++      reply = message.room.messages.create!(creator: user, body: reply_body)
++      reply.broadcast_create
++    end
++
++    def read_bounded_body(response)
++      return nil if response.content_length.to_i > MAX_RESPONSE_BYTES
++
++      body = +"".b
++      response.read_body do |chunk|
++        return nil if body.bytesize + chunk.bytesize > MAX_RESPONSE_BYTES
++        body << chunk.b
++      end
++      body
++    end
++
++    def decode_response_body(raw, charset)
++      return "" if raw.blank?
++
++      encoding = Encoding.find(charset) if charset.present?
++      text = raw.dup.force_encoding(encoding || Encoding::UTF_8)
++      text = text.encode(Encoding::UTF_8, invalid: :replace, undef: :replace) unless text.encoding == Encoding::UTF_8
++      text = text.scrub unless text.valid_encoding?
++      text
++    rescue ArgumentError
++      raw.dup.force_encoding(Encoding::UTF_8).scrub
++    end
++
++    def format_reply_body(text, content_type)
++      case content_type
++      when "text/plain"
++        ERB::Util.html_escape(text).gsub(/\r?\n/, "<br>")
++      when "text/html"
++        text
++      end
++    end
++
++    def room_name_for(room)
++      if room.direct?
++        room.users.without(user).pluck(:name).to_sentence.presence || user.name
++      else
++        room.name
++      end
++    end
++
++    def routes
++      Rails.application.routes.url_helpers
++    end
++end
+diff --git a/app/views/bots/_form.html.erb b/app/views/bots/_form.html.erb
+index d98b0cd..99a1c3a 100644
+--- a/app/views/bots/_form.html.erb
++++ b/app/views/bots/_form.html.erb
+@@ -26,6 +26,15 @@
+     </label>
+   </div>
+ 
++  <div class="flex align-center gap">
++    <label class="flex align-center gap flex-item-grow input input--actor">
++      <%= form.url_field :webhook_url, class: "input txt-large", autocomplete: "off", placeholder: "Webhook URL",
++            required: false, data: { "1p-ignore": true } %>
++      <span class="for-screen-reader">Webhook URL</span>
++      <%= image_tag "web.svg", aria: { hidden: "true" }, size: 24, class: "colorize--black" %>
++    </label>
++  </div>
++
+   <%= form.button class: "btn btn--reversed center txt-large", type: "submit" do %>
+     <%= image_tag "check.svg", aria: { hidden: "true" }, size: 20 %>
+     <span class="for-screen-reader">Save changes</span>
+diff --git a/db/migrate/20261210100357_create_webhooks.rb b/db/migrate/20261210100357_create_webhooks.rb
+new file mode 100644
+index 0000000..3aa651c
+--- /dev/null
++++ b/db/migrate/20261210100357_create_webhooks.rb
+@@ -0,0 +1,10 @@
++class CreateWebhooks < ActiveRecord::Migration[8.1]
++  def change
++    create_table :webhooks do |t|
++      t.references :user, null: false, foreign_key: true, index: { unique: true }
++      t.string :url, null: false
++
++      t.timestamps
++    end
++  end
++end
+diff --git a/db/schema.rb b/db/schema.rb
+index 39fb75b..3e36eff 100644
+--- a/db/schema.rb
++++ b/db/schema.rb
+@@ -10,7 +10,7 @@
+ #
+ # It's strongly recommended that you check this file into your version control system.
+ 
+-ActiveRecord::Schema[8.1].define(version: 2026_12_10_095153) do
++ActiveRecord::Schema[8.1].define(version: 2026_12_10_100357) do
+   create_table "accounts", force: :cascade do |t|
+     t.datetime "created_at", null: false
+     t.text "custom_styles"
+@@ -160,6 +160,14 @@ ActiveRecord::Schema[8.1].define(version: 2026_12_10_095153) do
+     t.index ["email_address"], name: "index_users_on_email_address", unique: true
+   end
+ 
++  create_table "webhooks", force: :cascade do |t|
++    t.datetime "created_at", null: false
++    t.datetime "updated_at", null: false
++    t.string "url", null: false
++    t.integer "user_id", null: false
++    t.index ["user_id"], name: "index_webhooks_on_user_id", unique: true
++  end
++
+   add_foreign_key "active_storage_attachments", "active_storage_blobs", column: "blob_id"
+   add_foreign_key "active_storage_variant_records", "active_storage_blobs", column: "blob_id"
+   add_foreign_key "bans", "users"
+@@ -170,6 +178,7 @@ ActiveRecord::Schema[8.1].define(version: 2026_12_10_095153) do
+   add_foreign_key "searches", "users"
+   add_foreign_key "sessions", "users"
+   add_foreign_key "users", "users", column: "creator_id"
++  add_foreign_key "webhooks", "users"
+ 
+   # Virtual tables defined in this database.
+   # Note that virtual tables may not work with other database engines. Be careful if changing database.
+diff --git a/docs/bots.md b/docs/bots.md
+index d2db5a6..bac03f7 100644
+--- a/docs/bots.md
++++ b/docs/bots.md
+@@ -30,3 +30,13 @@ Because bots are `User` records:
+ - Accepts either a `multipart/form-data` upload in `attachment` or a raw HTTP request body (UTF-8 decoded from `request.raw_post`, with no JSON/form envelope parsing).
+ - Returns `422 Unprocessable Content` when both body and attachment are absent/blank.
+ - Broadcasts the created message (`Message#broadcast_create`), triggers room receive / web push notifications via `after_create_commit`, and responds `201 Created` with `Location: /messages/:message_id`.
++
++## Bot Webhooks
++
++Bots may optionally have a `Webhook` record (`webhooks` table, `has_one :webhook` on `User` in `User::Bot`, unique FK `user_id`, non-null `url`):
++
++- Validated to be an `http://` or `https://` URL with a host (private/loopback addresses are allowed so self-hosted and local bots work).
++- Managed via the optional `"Webhook URL"` field on `/bots/new` and `/bots/:id/edit` (`User#webhook_url` / `User#webhook_url=`); submitting an empty value destroys the `Webhook` record. Deactivating a bot also destroys its webhook.
++- Triggered asynchronously when a non-bot user creates a message mentioning an active bot that belongs to the room (`Room#deliver_webhooks_later` enqueues one `Webhook::DeliverJob` on the `default` queue per mentioned bot with a webhook).
++- `Webhook#deliver` posts `Content-Type: application/json` containing `event: "mention"`, `author` (`id`, `name`), `room` (`id`, `name`, relative `reply_to` posting path), and `message` (`id`, `body.text` with that bot's own ActionText mention attachment stripped via `Message#plain_text_body_without_mention`, `body.html`, and relative deep link `link` `/rooms/:room_id/@:message_id`).
++- Response handling: `200 OK` with `text/plain` (HTML-escaped with `<br>` line breaks) or `text/html` (rendered through Campfire's presentation sanitizers) posts and broadcasts a non-blank reply message as the bot; `204 No Content`, blank bodies, other status codes, and unsupported content types post nothing. Network/timeout errors are rescued and logged without affecting message posting.
+diff --git a/test/controllers/autocompletable/users_controller_test.rb b/test/controllers/autocompletable/users_controller_test.rb
+index dbd1315..ddfe7c2 100644
+--- a/test/controllers/autocompletable/users_controller_test.rb
++++ b/test/controllers/autocompletable/users_controller_test.rb
+@@ -37,4 +37,20 @@ class Autocompletable::UsersControllerTest < ActionDispatch::IntegrationTest
+       get autocompletable_users_url(room_id: rooms(:watercooler).id, format: :json), params: { query: "da" }
+     end
+   end
++
++  test "room search includes active bots that belong to the room" do
++    active_bot = User.create_bot!(name: "Deploy Bot", creator: users(:david))
++    deactivated_bot = User.create_bot!(name: "Deploy Old Bot", creator: users(:david))
++    deactivated_bot.deactivate
++
++    get autocompletable_users_url(room_id: rooms(:hq).id, format: :json), params: { query: "Deploy" }
++    assert_response :success
++    names = response.parsed_body.map { |u| u["name"] }
++    assert_includes names, active_bot.name
++    assert_not_includes names, deactivated_bot.name
++
++    get autocompletable_users_url(room_id: rooms(:designers).id, format: :json), params: { query: "Deploy" }
++    assert_response :success
++    assert_empty response.parsed_body
++  end
+ end
+diff --git a/test/controllers/bots_controller_test.rb b/test/controllers/bots_controller_test.rb
+index 3afbaaf..ff988f8 100644
+--- a/test/controllers/bots_controller_test.rb
++++ b/test/controllers/bots_controller_test.rb
+@@ -76,6 +76,8 @@ class BotsControllerTest < ActionDispatch::IntegrationTest
+     assert_response :ok
+     assert_select "input[name='bot[name]'][required][placeholder='Name the bot']"
+     assert_select "input[type='file'][name='bot[avatar]']"
++    assert_select "input[name='bot[webhook_url]'][placeholder='Webhook URL']"
++    assert_select "label", text: /Webhook URL/
+     assert_select "button[type='submit']", text: /Save changes/
+   end
+ 
+@@ -109,11 +111,45 @@ class BotsControllerTest < ActionDispatch::IntegrationTest
+     assert_response :unprocessable_content
+   end
+ 
++  test "create saves optional webhook URL and rejects invalid webhook URL" do
++    sign_in :kevin
++
++    assert_difference -> { User.active.bot.count }, +1 do
++      assert_difference -> { Webhook.count }, +1 do
++        post bots_url, params: {
++          bot: {
++            name: "Hook Bot",
++            webhook_url: "https://bot.example.test/callback"
++          }
++        }
++      end
++    end
++
++    assert_redirected_to bots_url
++    bot = User.active.bot.find_by!(name: "Hook Bot")
++    assert_equal "https://bot.example.test/callback", bot.webhook_url
++
++    assert_no_difference -> { User.bot.count } do
++      post bots_url, params: {
++        bot: {
++          name: "Invalid Hook Bot",
++          webhook_url: "not-a-valid-url"
++        }
++      }
++    end
++    assert_response :unprocessable_content
++    assert_select "input[name='bot[webhook_url]'][value='not-a-valid-url']"
++  end
++
+   test "edit renders form and delete button for creator and administrator" do
++    @kevin_bot.update!(webhook_url: "https://bot.example.test/deploy")
++
+     sign_in :kevin
+     get edit_bot_url(@kevin_bot)
+     assert_response :ok
+     assert_select "input[name='bot[name]'][value='Deploy Bot']"
++    assert_select "input[name='bot[webhook_url]'][value='https://bot.example.test/deploy']"
++    assert_select "label", text: /Webhook URL/
+     assert_select "button", text: /Delete this chat bot/
+     assert_select "button[data-turbo-confirm]"
+ 
+@@ -170,6 +206,29 @@ class BotsControllerTest < ActionDispatch::IntegrationTest
+     assert_equal "Deploy Bot", @kevin_bot.reload.name
+   end
+ 
++  test "update sets, changes, validates, and clears webhook URL" do
++    sign_in :kevin
++
++    patch bot_url(@kevin_bot), params: { bot: { webhook_url: "https://bot.example.test/v1" } }
++    assert_redirected_to bots_url
++    assert_equal "https://bot.example.test/v1", @kevin_bot.reload.webhook_url
++
++    patch bot_url(@kevin_bot), params: { bot: { webhook_url: "https://bot.example.test/v2" } }
++    assert_redirected_to bots_url
++    assert_equal "https://bot.example.test/v2", @kevin_bot.reload.webhook_url
++
++    patch bot_url(@kevin_bot), params: { bot: { webhook_url: "ftp://bad.example.test" } }
++    assert_response :unprocessable_content
++    assert_equal "https://bot.example.test/v2", @kevin_bot.reload.webhook_url
++
++    assert_difference -> { Webhook.count }, -1 do
++      patch bot_url(@kevin_bot), params: { bot: { webhook_url: "" } }
++    end
++    assert_redirected_to bots_url
++    assert_nil @kevin_bot.reload.webhook
++    assert_nil @kevin_bot.webhook_url
++  end
++
+   test "update is forbidden for other non-admin members" do
+     sign_in :jz
+ 
+diff --git a/test/controllers/messages_controller_test.rb b/test/controllers/messages_controller_test.rb
+index dfac2bc..ceb9e3e 100644
+--- a/test/controllers/messages_controller_test.rb
++++ b/test/controllers/messages_controller_test.rb
+@@ -139,6 +139,61 @@ class MessagesControllerTest < ActionDispatch::IntegrationTest
+     assert_response :forbidden
+   end
+ 
++  test "mentioning a bot enqueues webhook without blocking message creation and supports sync and async replies" do
++    room = rooms(:hq)
++    bot = User.create_bot!(name: "Ops Bot", creator: users(:david), webhook_url: "https://ops.example.test/webhook")
++
++    # 1. Message creation only enqueues the webhook job (never makes synchronous HTTP calls)
++    assert_enqueued_jobs 1, only: Webhook::DeliverJob do
++      post room_messages_url(room, format: :turbo_stream), params: {
++        message: {
++          body: "<div>#{mention_attachment_for(bot)} restart the build please</div>",
++          client_message_id: "mention-1"
++        }
++      }
++    end
++    assert_response :success
++    trigger_message = room.messages.last
++
++    # 2. Job delivers exact JSON payload and posts synchronous text/plain reply
++    received_payload = nil
++    WebMock.stub_request(:post, "https://ops.example.test/webhook")
++      .with(headers: { "Content-Type" => "application/json" })
++      .with { |req| received_payload = JSON.parse(req.body); true }
++      .to_return(status: 200, body: "Restarted!", headers: { "Content-Type" => "text/plain" })
++
++    assert_difference -> { room.messages.count }, +1 do
++      perform_enqueued_jobs only: Webhook::DeliverJob
++    end
++
++    assert_equal "mention", received_payload["event"]
++    assert_equal({ "id" => users(:david).id, "name" => users(:david).name }, received_payload["author"])
++    assert_equal({
++      "id" => room.id,
++      "name" => room.name,
++      "reply_to" => "/rooms/#{room.id}/#{bot.bot_key}/messages"
++    }, received_payload["room"])
++    assert_equal trigger_message.id, received_payload.dig("message", "id")
++    assert_equal "restart the build please", received_payload.dig("message", "body", "text")
++    assert_equal "/rooms/#{room.id}/@#{trigger_message.id}", received_payload.dig("message", "link")
++    assert_equal "Restarted!", room.messages.last.plain_text_body
++    assert_equal bot, room.messages.last.creator
++
++    # 3. Asynchronous reply via room.reply_to works out-of-band
++    assert_difference -> { room.messages.count }, +1 do
++      post received_payload.dig("room", "reply_to"),
++        params: "Build finished!",
++        headers: { "CONTENT_TYPE" => "text/plain" }
++    end
++    assert_response :created
++    assert_equal "Build finished!", room.messages.last.plain_text_body
++
++    # 4. Deep link opens the room containing the triggering message
++    get received_payload.dig("message", "link")
++    assert_response :success
++    ensure_messages_present trigger_message
++  end
++
+   private
+     def ensure_messages_present(*messages, count: 1)
+       messages.each do |message|
+diff --git a/test/jobs/webhook/deliver_job_test.rb b/test/jobs/webhook/deliver_job_test.rb
+new file mode 100644
+index 0000000..c794fbb
+--- /dev/null
++++ b/test/jobs/webhook/deliver_job_test.rb
+@@ -0,0 +1,78 @@
++require "test_helper"
++
++class Webhook::DeliverJobTest < ActiveSupport::TestCase
++  setup do
++    @room = rooms(:hq)
++    @bot = User.create_bot!(name: "Deploy Bot", creator: users(:kevin), webhook_url: "https://bot.example.test/webhook")
++  end
++
++  test "mentioning a bot with a webhook enqueues one Webhook::DeliverJob" do
++    assert_enqueued_with(job: Webhook::DeliverJob) do
++      @room.messages.create!(
++        creator: users(:kevin),
++        body: "<div>#{mention_attachment_for(@bot)} deploy</div>"
++      )
++    end
++  end
++
++  test "mentioning the same bot twice in one message enqueues only one job" do
++    assert_enqueued_jobs 1, only: Webhook::DeliverJob do
++      @room.messages.create!(
++        creator: users(:kevin),
++        body: "<div>#{mention_attachment_for(@bot)} #{mention_attachment_for(@bot)} deploy</div>"
++      )
++    end
++  end
++
++  test "mentioning multiple bots with webhooks enqueues one job per bot" do
++    other_bot = User.create_bot!(name: "Alert Bot", creator: users(:kevin), webhook_url: "https://alert.example.test/hook")
++    bot_without_webhook = User.create_bot!(name: "Silent Bot", creator: users(:kevin))
++
++    assert_enqueued_jobs 2, only: Webhook::DeliverJob do
++      @room.messages.create!(
++        creator: users(:kevin),
++        body: "<div>#{mention_attachment_for(@bot)} #{mention_attachment_for(other_bot)} #{mention_attachment_for(bot_without_webhook)} hi</div>"
++      )
++    end
++  end
++
++  test "mentioning a bot without a webhook or not in the room enqueues nothing" do
++    silent_bot = User.create_bot!(name: "Silent Bot", creator: users(:kevin))
++    closed_room = rooms(:designers)
++
++    assert_no_enqueued_jobs only: Webhook::DeliverJob do
++      @room.messages.create!(
++        creator: users(:kevin),
++        body: "<div>#{mention_attachment_for(silent_bot)} hi</div>"
++      )
++
++      closed_room.messages.create!(
++        creator: users(:david),
++        body: "<div>#{mention_attachment_for(@bot)} hi</div>"
++      )
++    end
++  end
++
++  test "bot message mentioning a bot does not enqueue webhook jobs" do
++    other_bot = User.create_bot!(name: "Other Bot", creator: users(:kevin), webhook_url: "https://other.example.test/hook")
++
++    assert_no_enqueued_jobs only: Webhook::DeliverJob do
++      @room.messages.create!(
++        creator: @bot,
++        body: "<div>#{mention_attachment_for(@bot)} #{mention_attachment_for(other_bot)} loop?</div>"
++      )
++    end
++  end
++
++  test "discards cleanly if message or webhook is deleted before job runs" do
++    message = @room.messages.create!(
++      creator: users(:kevin),
++      body: "<div>#{mention_attachment_for(@bot)} deploy</div>"
++    )
++    message.destroy!
++
++    assert_nothing_raised do
++      perform_enqueued_jobs only: Webhook::DeliverJob
++    end
++  end
++end
+diff --git a/test/models/user/bot_test.rb b/test/models/user/bot_test.rb
+index f8e6243..910c630 100644
+--- a/test/models/user/bot_test.rb
++++ b/test/models/user/bot_test.rb
+@@ -82,4 +82,31 @@ class User::BotTest < ActiveSupport::TestCase
+     assert users(:david).can_administer?(bot)
+     assert_not users(:jz).can_administer?(bot)
+   end
++
++  test "bot webhook_url can be set, updated, cleared, and destroyed on deactivate" do
++    bot = User.create_bot!(name: "Hook Bot", creator: users(:kevin), webhook_url: "https://example.test/hook")
++    assert_equal "https://example.test/hook", bot.reload.webhook_url
++    assert_equal "https://example.test/hook", bot.webhook.url
++
++    bot.update!(webhook_url: "http://127.0.0.1:4567/new-hook")
++    assert_equal "http://127.0.0.1:4567/new-hook", bot.reload.webhook_url
++
++    assert_difference -> { Webhook.count }, -1 do
++      bot.update!(webhook_url: "   ")
++    end
++    assert_nil bot.reload.webhook
++    assert_nil bot.webhook_url
++
++    bot.update!(webhook_url: "https://example.test/again")
++    assert_difference -> { Webhook.count }, -1 do
++      bot.deactivate
++    end
++    assert_nil bot.reload.webhook
++  end
++
++  test "invalid webhook_url prevents saving bot" do
++    bot = User.new(role: :bot, name: "Bad Hook Bot", creator: users(:kevin), webhook_url: "ftp://invalid.test/hook")
++    assert_not bot.valid?
++    assert_equal "ftp://invalid.test/hook", bot.webhook_url
++  end
+ end
+diff --git a/test/models/webhook_test.rb b/test/models/webhook_test.rb
+new file mode 100644
+index 0000000..1ccd537
+--- /dev/null
++++ b/test/models/webhook_test.rb
+@@ -0,0 +1,215 @@
++require "test_helper"
++
++class WebhookTest < ActiveSupport::TestCase
++  include ActionDispatch::Assertions::SelectorAssertions
++
++  setup do
++    @room = rooms(:hq)
++    @bot = User.create_bot!(name: "Deploy Bot", creator: users(:kevin), webhook_url: "https://bot.example.test/webhook")
++    @webhook = @bot.webhook
++  end
++
++  test "validates url is http or https with a host" do
++    assert Webhook.new(user: @bot, url: "https://bot.example.test/hook").valid?
++    assert Webhook.new(user: @bot, url: "http://127.0.0.1:4567/hook?token=abc").valid?
++    assert Webhook.new(user: @bot, url: "http://localhost:3001/webhook").valid?
++
++    %w[ ftp://bot.example.test/hook javascript:alert(1) /relative/path not-a-url http:// ].each do |invalid_url|
++      webhook = Webhook.new(user: @bot, url: invalid_url)
++      assert_not webhook.valid?, "expected #{invalid_url.inspect} to be invalid"
++      assert_includes webhook.errors[:url], "is invalid"
++    end
++
++    blank_webhook = Webhook.new(user: @bot, url: "")
++    assert_not blank_webhook.valid?
++    assert_includes blank_webhook.errors[:url], "can't be blank"
++  end
++
++  test "payload_for builds the expected JSON structure and strips only this bot's mention" do
++    other_bot = User.create_bot!(name: "Other Bot", creator: users(:kevin))
++    html = "<div>#{mention_attachment_for(@bot)} restart the build for #{mention_attachment_for(:david)} and #{mention_attachment_for(other_bot)}</div>"
++    message = @room.messages.create!(creator: users(:kevin), body: html)
++
++    payload = @webhook.payload_for(message)
++
++    assert_equal "mention", payload[:event]
++    assert_equal({ id: users(:kevin).id, name: users(:kevin).name }, payload[:author])
++    assert_equal({
++      id: @room.id,
++      name: @room.name,
++      reply_to: "/rooms/#{@room.id}/#{@bot.bot_key}/messages"
++    }, payload[:room])
++    assert_equal message.id, payload[:message][:id]
++    assert_equal "restart the build for @David and @Other Bot", payload[:message][:body][:text]
++    assert_equal message.body.body.to_html, payload[:message][:body][:html]
++    assert_equal "/rooms/#{@room.id}/@#{message.id}", payload[:message][:link]
++  end
++
++  test "plain_text_body_without_mention handles edge cases without mutating html" do
++    bot = @bot
++    cases = [
++      [ "<div>#{mention_attachment_for(bot)} restart the build please</div>", "restart the build please" ],
++      [ "<div>#{mention_attachment_for(bot)}&nbsp;restart the build please</div>", "restart the build please" ],
++      [ "<div>Hey #{mention_attachment_for(bot)} restart the build</div>", "Hey restart the build" ],
++      [ "<div>#{mention_attachment_for(bot)} #{mention_attachment_for(bot)} restart</div>", "restart" ],
++      [ "<div>Hey #{mention_attachment_for(bot)} #{mention_attachment_for(bot)} restart</div>", "Hey restart" ],
++      [ "<div>restart #{mention_attachment_for(bot)}</div>", "restart" ],
++      [ "<div>#{mention_attachment_for(bot)} mention Deploy Bot literally</div>", "mention Deploy Bot literally" ],
++      [ "<div>#{mention_attachment_for(bot)}</div>", "" ],
++      [ "<div>#{mention_attachment_for(bot)}\nline 1\n  indented</div>", "line 1\n  indented" ]
++    ]
++
++    cases.each do |html, expected|
++      message = Message.new(room: @room, creator: users(:kevin), body: html)
++      original_html = message.body.body.to_html
++
++      assert_equal expected, message.plain_text_body_without_mention(bot)
++      assert_equal original_html, message.body.body.to_html
++    end
++  end
++
++  test "payload_for uses participant name for direct rooms" do
++    dm = Rooms::Direct.create_for({ creator: users(:kevin) }, users: [ users(:kevin), @bot ])
++    message = dm.messages.create!(creator: users(:kevin), body: "<div>#{mention_attachment_for(@bot)} ping</div>")
++
++    payload = @webhook.payload_for(message)
++
++    assert_equal dm.id, payload[:room][:id]
++    assert_equal users(:kevin).name, payload[:room][:name]
++    assert_equal "/rooms/#{dm.id}/#{@bot.bot_key}/messages", payload[:room][:reply_to]
++    assert_equal "/rooms/#{dm.id}/@#{message.id}", payload[:message][:link]
++  end
++
++  test "deliver sends JSON POST and posts text/plain reply with escaped HTML and preserved newlines" do
++    message = @room.messages.create!(
++      creator: users(:kevin),
++      body: "<div>#{mention_attachment_for(@bot)} restart the build please</div>"
++    )
++
++    received_body = nil
++    stub = WebMock.stub_request(:post, "https://bot.example.test/webhook")
++      .with(headers: { "Content-Type" => "application/json" })
++      .with { |req| received_body = JSON.parse(req.body); true }
++      .to_return(
++        status: 200,
++        body: "Build #42 <restarted> ✅\nCheck logs",
++        headers: { "Content-Type" => "text/plain; charset=utf-8" }
++      )
++
++    assert_difference -> { @room.messages.count }, +1 do
++      assert_no_enqueued_jobs only: Webhook::DeliverJob do
++        @webhook.deliver(message)
++      end
++    end
++
++    assert_requested stub
++    assert_equal "mention", received_body["event"]
++    assert_equal "restart the build please", received_body.dig("message", "body", "text")
++    assert_equal "/rooms/#{@room.id}/#{@bot.bot_key}/messages", received_body.dig("room", "reply_to")
++    assert_equal "/rooms/#{@room.id}/@#{message.id}", received_body.dig("message", "link")
++
++    reply = @room.messages.last
++    assert_equal @bot, reply.creator
++    assert_equal "Build #42 <restarted> ✅\nCheck logs", reply.plain_text_body
++    assert_includes reply.body.body.to_html, "&lt;restarted&gt;"
++    assert_includes reply.body.body.to_html, "<br>"
++  end
++
++  test "deliver posts text/html reply and broadcasts it" do
++    message = @room.messages.create!(
++      creator: users(:kevin),
++      body: "<div>#{mention_attachment_for(@bot)} status</div>"
++    )
++
++    WebMock.stub_request(:post, "https://bot.example.test/webhook")
++      .to_return(
++        status: 200,
++        body: "<strong>All systems green</strong>",
++        headers: { "Content-Type" => "text/html; charset=utf-8" }
++      )
++
++    assert_difference -> { @room.messages.count }, +1 do
++      @webhook.deliver(message)
++    end
++
++    reply = @room.messages.last
++    assert_equal @bot, reply.creator
++    assert_equal "All systems green", reply.plain_text_body
++    assert_includes reply.body.body.to_html, "<strong>All systems green</strong>"
++    assert_rendered_turbo_stream_broadcast @room, :messages, action: "append", target: [ @room, :messages ] do
++      assert_select ".message__author", text: /Deploy Bot/
++      assert_select ".message__body strong", text: "All systems green"
++    end
++  end
++
++  test "deliver posts nothing on 204 No Content" do
++    message = @room.messages.create!(
++      creator: users(:kevin),
++      body: "<div>#{mention_attachment_for(@bot)} async task</div>"
++    )
++
++    stub = WebMock.stub_request(:post, "https://bot.example.test/webhook")
++      .to_return(status: 204, body: "")
++
++    assert_no_difference -> { @room.messages.count } do
++      @webhook.deliver(message)
++    end
++
++    assert_requested stub
++  end
++
++  test "deliver posts nothing on blank body, unsupported content type, error status, or oversized body" do
++    message = @room.messages.create!(
++      creator: users(:kevin),
++      body: "<div>#{mention_attachment_for(@bot)} ping</div>"
++    )
++
++    responses = [
++      { status: 200, body: "   ", headers: { "Content-Type" => "text/plain" } },
++      { status: 200, body: '{"ok":true}', headers: { "Content-Type" => "application/json" } },
++      { status: 200, body: "No content type" },
++      { status: 500, body: "Internal error", headers: { "Content-Type" => "text/plain" } },
++      { status: 404, body: "Not found", headers: { "Content-Type" => "text/html" } },
++      { status: 200, body: "x" * (Webhook::MAX_RESPONSE_BYTES + 1), headers: { "Content-Type" => "text/plain" } }
++    ]
++
++    responses.each do |resp|
++      WebMock.reset!
++      WebMock.stub_request(:post, "https://bot.example.test/webhook").to_return(resp)
++
++      assert_no_difference -> { @room.messages.count } do
++        @webhook.deliver(message)
++      end
++    end
++  end
++
++  test "deliver rescues network errors and timeouts without raising" do
++    message = @room.messages.create!(
++      creator: users(:kevin),
++      body: "<div>#{mention_attachment_for(@bot)} ping</div>"
++    )
++
++    WebMock.stub_request(:post, "https://bot.example.test/webhook").to_timeout
++
++    assert_no_difference -> { @room.messages.count } do
++      assert_nothing_raised do
++        @webhook.deliver(message)
++      end
++    end
++  end
++
++  test "deliver skips if bot was deactivated or removed from room" do
++    closed_room = rooms(:designers)
++    closed_room.memberships.grant_to(@bot)
++    message = closed_room.messages.create!(
++      creator: users(:david),
++      body: "<div>#{mention_attachment_for(@bot)} ping</div>"
++    )
++
++    stub = WebMock.stub_request(:post, "https://bot.example.test/webhook").to_return(status: 204)
++
++    closed_room.memberships.revoke_from(@bot)
++    @webhook.deliver(message)
++    assert_not_requested stub
++  end
++end
+diff --git a/test/system/bots_test.rb b/test/system/bots_test.rb
+index bc12203..42d04a8 100644
+--- a/test/system/bots_test.rb
++++ b/test/system/bots_test.rb
+@@ -1,5 +1,6 @@
+ require "application_system_test_case"
+ require "net/http"
++require "socket"
+ 
+ class BotsTest < ApplicationSystemTestCase
+   test "member creates, uses, edits, and deletes a chat bot" do
+@@ -57,12 +58,167 @@ class BotsTest < ApplicationSystemTestCase
+     assert_equal "401", deleted_response.code
+   end
+ 
++  test "mentioning a bot triggers its webhook for sync text/plain, sync text/html, 204, and async replies" do
++    requests = Queue.new
++    next_response = Queue.new
++
++    with_async_jobs do
++      with_webhook_server(requests, next_response) do |webhook_url|
++        sign_in "kevin@37signals.com"
++
++        visit new_bot_url
++        fill_in "Name the bot", with: "Build Bot"
++        fill_in "Webhook URL", with: webhook_url
++        click_on "Save changes"
++
++        assert_current_path bots_path
++        bot_code = nil
++        within "li", text: "Build Bot" do
++          bot_code = find_field("Bot code").value
++        end
++
++        open_room = rooms(:hq)
++        join_room open_room
++
++        # 1. Mention bot via @-mention autocomplete and receive synchronous text/plain reply
++        next_response << { status: "200 OK", content_type: "text/plain; charset=utf-8", body: "Build restarted ✅" }
++        mention_bot_and_send("Build Bot", "restart the build please")
++
++        assert_selector ".message", text: /Build Bot/ do
++          assert_text "Build restarted ✅"
++        end
++
++        req = requests.pop(timeout: 5)
++        assert_equal "application/json", req[:content_type]
++        payload = JSON.parse(req[:body])
++        assert_equal "mention", payload["event"]
++        assert_equal({ "id" => users(:kevin).id, "name" => users(:kevin).name }, payload["author"])
++        assert_equal open_room.id, payload.dig("room", "id")
++        assert_equal open_room.name, payload.dig("room", "name")
++        assert_equal "/rooms/#{open_room.id}/#{bot_code}/messages", payload.dig("room", "reply_to")
++        assert_equal "restart the build please", payload.dig("message", "body", "text")
++        assert_includes payload.dig("message", "body", "html"), "restart the build please"
++        assert_match %r{\A/rooms/#{open_room.id}/@\d+\z}, payload.dig("message", "link")
++
++        # 2. Synchronous text/html reply
++        next_response << { status: "200 OK", content_type: "text/html", body: "<strong>Build #42 green</strong>" }
++        mention_bot_and_send("Build Bot", "status check")
++
++        assert_selector ".message .message__body strong", text: "Build #42 green"
++        req2 = requests.pop(timeout: 5)
++        assert_equal "status check", JSON.parse(req2[:body]).dig("message", "body", "text")
++
++        # 3. 204 No Content posts nothing synchronously; bot replies asynchronously using room.reply_to
++        next_response << { status: "204 No Content", content_type: nil, body: "" }
++        mention_bot_and_send("Build Bot", "run long job")
++
++        req3 = requests.pop(timeout: 5)
++        payload3 = JSON.parse(req3[:body])
++        assert_equal "run long job", payload3.dig("message", "body", "text")
++
++        async_response = post_to_path(payload3.dig("room", "reply_to"), "Long job finished later")
++        assert_equal "201", async_response.code
++
++        assert_selector ".message", text: /Build Bot/ do
++          assert_text "Long job finished later"
++        end
++
++        # 4. Deep link opens the room with the triggering message highlighted
++        visit "http://#{Capybara.current_session.server.host}:#{Capybara.current_session.server.port}#{payload.dig("message", "link")}"
++        assert_selector ".message.search-highlight[data-message-id='#{payload.dig("message", "id")}']"
++
++        # 5. Clearing Webhook URL on edit page removes the webhook
++        visit bots_url
++        click_on "Edit Build Bot"
++        assert_field "Webhook URL", with: webhook_url
++        fill_in "Webhook URL", with: ""
++        click_on "Save changes"
++
++        assert_current_path bots_path
++        click_on "Edit Build Bot"
++        assert_field "Webhook URL", with: ""
++
++        join_room open_room
++        mention_bot_and_send("Build Bot", "should not trigger webhook")
++        assert_selector ".message", text: /should not trigger webhook/
++        sleep 0.2
++        assert requests.empty?, "expected no webhook delivery after clearing Webhook URL"
++      end
++    end
++  end
++
+   private
++    def mention_bot_and_send(bot_name, text)
++      editor = find("trix-editor#message_body")
++      editor.click
++      editor.send_keys("@#{bot_name.split.first}")
++
++      assert_selector "suggestion-option[role='option']", text: bot_name
++      find("suggestion-option[role='option']", text: bot_name).click
++
++      editor.send_keys(text)
++      click_on "send"
++    end
++
+     def post_bot_message(room, bot_code, body)
+-      uri = URI.parse("http://#{Capybara.current_session.server.host}:#{Capybara.current_session.server.port}/rooms/#{room.id}/#{bot_code}/messages")
++      post_to_path("/rooms/#{room.id}/#{bot_code}/messages", body)
++    end
++
++    def post_to_path(path, body)
++      uri = URI.parse("http://#{Capybara.current_session.server.host}:#{Capybara.current_session.server.port}#{path}")
+       request = Net::HTTP::Post.new(uri)
+       request["Content-Type"] = "application/x-www-form-urlencoded"
+       request.body = body
+       Net::HTTP.start(uri.host, uri.port) { |http| http.request(request) }
+     end
++
++    def with_async_jobs
++      previous_adapter = ActiveJob::Base.queue_adapter
++      ActiveJob::Base.queue_adapter = :async
++      yield
++    ensure
++      ActiveJob::Base.queue_adapter = previous_adapter
++    end
++
++    def with_webhook_server(requests, next_response)
++      server = TCPServer.new("127.0.0.1", 0)
++      port = server.addr[1]
++
++      thread = Thread.new do
++        loop do
++          socket = server.accept
++          begin
++            request_line = socket.gets
++            next unless request_line
++
++            headers = {}
++            while (line = socket.gets) && line != "\r\n"
++              key, value = line.split(":", 2)
++              headers[key.downcase] = value.strip if key && value
++            end
++
++            length = headers["content-length"].to_i
++            body = length > 0 ? socket.read(length) : ""
++            requests << { request_line: request_line, content_type: headers["content-type"], body: body }
++
++            resp = next_response.pop(true) rescue { status: "204 No Content", content_type: nil, body: "" }
++            resp_body = resp[:body].to_s.b
++            header_lines = [ "HTTP/1.1 #{resp[:status]}", "Content-Length: #{resp_body.bytesize}", "Connection: close" ]
++            header_lines << "Content-Type: #{resp[:content_type]}" if resp[:content_type]
++
++            socket.write("#{header_lines.join("\r\n")}\r\n\r\n")
++            socket.write(resp_body) unless resp_body.empty?
++          ensure
++            socket.close
++          end
++        end
++      rescue IOError, Errno::EBADF
++        # Server closed during teardown
++      end
++
++      yield "http://127.0.0.1:#{port}/webhook"
++    ensure
++      server&.close
++      thread&.join(2)
++    end
+ end
+diff --git a/test/test_helpers/mention_test_helper.rb b/test/test_helpers/mention_test_helper.rb
+index 81337c3..7bb2666 100644
+--- a/test/test_helpers/mention_test_helper.rb
++++ b/test/test_helpers/mention_test_helper.rb
+@@ -1,6 +1,6 @@
+ module MentionTestHelper
+-  def mention_attachment_for(name)
+-    user = users(name)
++  def mention_attachment_for(name_or_user)
++    user = name_or_user.is_a?(User) ? name_or_user : users(name_or_user)
+     attachment_body = ApplicationController.render partial: "users/mention", locals: { user: user }
+     "<action-text-attachment sgid=\"#{user.attachable_sgid}\" content-type=\"application/vnd.campfire.mention\" content=\"#{attachment_body.gsub('"', '&quot;')}\"></action-text-attachment>"
+   end

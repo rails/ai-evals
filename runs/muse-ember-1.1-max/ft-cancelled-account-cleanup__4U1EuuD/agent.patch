@@ -1,0 +1,370 @@
+diff --git a/app/jobs/account/incinerate_due_job.rb b/app/jobs/account/incinerate_due_job.rb
+new file mode 100644
+index 0000000..e5e9982
+--- /dev/null
++++ b/app/jobs/account/incinerate_due_job.rb
+@@ -0,0 +1,5 @@
++class Account::IncinerateDueJob < ApplicationJob
++  def perform
++    Account.incinerate_due
++  end
++end
+diff --git a/app/models/account.rb b/app/models/account.rb
+index a6a70b1..92590d9 100644
+--- a/app/models/account.rb
++++ b/app/models/account.rb
+@@ -1,5 +1,5 @@
+ class Account < ApplicationRecord
+-  include Account::Storage, Cancellable, Entropic, MultiTenantable, Seedeable
++  include Account::Storage, Cancellable, Entropic, Incineratable, MultiTenantable, Seedeable
+ 
+   has_one :join_code, dependent: :destroy
+   has_many :users, dependent: :destroy
+diff --git a/app/models/account/incineratable.rb b/app/models/account/incineratable.rb
+index 2357b99..92089a7 100644
+--- a/app/models/account/incineratable.rb
++++ b/app/models/account/incineratable.rb
+@@ -1,3 +1,125 @@
+ module Account::Incineratable
++  extend ActiveSupport::Concern
++
+   INCINERATION_GRACE_PERIOD = 30.days
++
++  # ActiveStorage blobs are purged explicitly below instead of being
++  # deleted inline: a blob may still be attached to a record outside
++  # this account (e.g. a global Identity avatar), and those must be
++  # kept. Variant records belong to blobs, so they follow the same rule.
++  BLOB_TABLES = %w[ active_storage_blobs active_storage_variant_records ].freeze
++
++  included do
++    scope :due_for_incineration, -> {
++      joins(:cancellation).where(account_cancellations: { created_at: ..INCINERATION_GRACE_PERIOD.ago })
++    }
++  end
++
++  class_methods do
++    def incinerate_due
++      due_for_incineration.find_each do |account|
++        account.incinerate
++      end
++    end
++  end
++
++  # Permanently removes this account and all data associated with it.
++  #
++  # `destroy!` cascades through the dependent associations declared on
++  # Account and its children, but that is not quite everything: storage
++  # ledger entries have no dependent destroy, blobs are only purged
++  # asynchronously, and a few join tables are not covered by the
++  # associations at all. The sweeps below remove whatever the cascade
++  # leaves behind so that no rows scoped to this account remain.
++  # Global records such as Identities are intentionally kept: an
++  # Identity can belong to users in other, still-active accounts.
++  def incinerate
++    # Re-check against the database in case the account was reactivated
++    # after it was loaded by `incinerate_due`.
++    if self.class.due_for_incineration.exists?(id)
++      board_ids = boards.ids
++      filter_ids = Filter.where(account_id: id).ids
++      tag_ids = tags.ids
++      user_ids = users.ids
++
++      Current.with_account(self) do
++        destroy!
++        destroy_search_records
++        delete_remaining_account_rows
++        purge_unattached_blobs
++        delete_remaining_join_rows(board_ids:, filter_ids:, tag_ids:, user_ids:)
++        delete_storage_totals(board_ids)
++      end
++    end
++  end
++
++  private
++    # Search records are removed by an after_destroy_commit callback on
++    # Card/Comment, but destroy any stragglers through the model so the
++    # underlying search index (FTS5 on SQLite) is cleaned up as well.
++    def destroy_search_records
++      Search::Record.for(id).where(account_id: id).find_each(&:destroy)
++    end
++
++    # Safety net: delete any remaining rows scoped to this account in
++    # tables that carry an account_id, whether or not destroying the
++    # account cascaded to them. Runs before the blob purge so that
++    # leftover attachments are gone and their blobs become purgeable.
++    def delete_remaining_account_rows
++      connection = self.class.connection
++
++      connection.tables.each do |table|
++        next if BLOB_TABLES.include?(table)
++
++        column = connection.columns(table).find { |column| column.name == "account_id" }
++        next unless column
++
++        connection.delete <<~SQL
++          DELETE FROM #{connection.quote_table_name(table)}
++          WHERE account_id = #{connection.quote(ActiveRecord::Type::Uuid.new.serialize(id))}
++        SQL
++      end
++    end
++
++    def purge_unattached_blobs
++      ActiveStorage::Blob.where(account_id: id).find_each do |blob|
++        blob.purge unless blob.attachments.exists?
++      end
++    end
++
++    # HABTM join tables carry no account_id, and destroying a Filter
++    # normally removes its join rows. Sweep by the collected ids in
++    # case any rows survived (e.g. a join row left by a destroyed
++    # board, tag, or user on the other side of the association).
++    def delete_remaining_join_rows(board_ids:, filter_ids:, tag_ids:, user_ids:)
++      delete_join_rows("boards_filters", board_id: board_ids, filter_id: filter_ids)
++      delete_join_rows("filters_tags", filter_id: filter_ids, tag_id: tag_ids)
++      delete_join_rows("assignees_filters", filter_id: filter_ids, assignee_id: user_ids)
++      delete_join_rows("creators_filters", filter_id: filter_ids, creator_id: user_ids)
++      delete_join_rows("closers_filters", filter_id: filter_ids, closer_id: user_ids)
++    end
++
++    def delete_join_rows(table, conditions)
++      clauses = conditions.filter_map do |column, ids|
++        "#{column} IN (#{quoted_uuids(ids)})" unless ids.empty?
++      end
++      return if clauses.empty?
++
++      connection = self.class.connection
++      connection.delete <<~SQL
++        DELETE FROM #{connection.quote_table_name(table)}
++        WHERE #{clauses.join(" OR ")}
++      SQL
++    end
++
++    def quoted_uuids(ids)
++      ids.map { |uuid| self.class.connection.quote(ActiveRecord::Type::Uuid.new.serialize(uuid)) }.join(", ")
++    end
++
++    def delete_storage_totals(board_ids)
++      Storage::Total
++        .where(owner_type: "Account", owner_id: id)
++        .or(Storage::Total.where(owner_type: "Board", owner_id: board_ids))
++        .delete_all
++    end
+ end
+diff --git a/app/models/storage/entry.rb b/app/models/storage/entry.rb
+index d5ed775..8d624c7 100644
+--- a/app/models/storage/entry.rb
++++ b/app/models/storage/entry.rb
+@@ -7,10 +7,13 @@ class Storage::Entry < ApplicationRecord
+ 
+   # Records may be destroyed (during cascading deletes) but .id still works.
+   # Skip entirely if account is destroyed - no need to track storage for deleted accounts.
++  # The account may be a separate in-memory instance (e.g. snapshotted from an
++  # attachment being destroyed by a cascading account delete) that is not marked
++  # destroyed, so check whether the account still exists in the database as well.
+   # Skip materialize jobs for destroyed boards since there's nothing to update.
+   def self.record(delta:, operation:, account:, board: nil, recordable: nil, blob: nil)
+     return if delta.zero?
+-    return if account.destroyed?
++    return if account.destroyed? || !Account.exists?(account.id)
+     entry = create! \
+       account_id: account.id,
+       board_id: board&.id,
+diff --git a/config/recurring.yml b/config/recurring.yml
+index 549f6ae..aeabd1a 100644
+--- a/config/recurring.yml
++++ b/config/recurring.yml
+@@ -13,6 +13,9 @@ production: &production
+   delete_unused_tags:
+     class: DeleteUnusedTagsJob
+     schedule: every day at 04:02
++  incinerate_due_accounts:
++    class: Account::IncinerateDueJob
++    schedule: every day at 04:30
+ 
+   # Operations cleanup and backups
+   clear_solid_queue_finished_jobs:
+diff --git a/test/jobs/account/incinerate_due_job_test.rb b/test/jobs/account/incinerate_due_job_test.rb
+new file mode 100644
+index 0000000..80b2a2a
+--- /dev/null
++++ b/test/jobs/account/incinerate_due_job_test.rb
+@@ -0,0 +1,179 @@
++require "test_helper"
++
++class Account::IncinerateDueJobTest < ActiveJob::TestCase
++  setup do
++    @account = accounts(:"37s")
++    @user = users(:david)
++    @other_account = accounts(:initech)
++  end
++
++  test "incinerates accounts canceled more than 30 days ago" do
++    cancel_account(@account, @user, 31.days.ago)
++
++    assert_changes -> { Account.exists?(@account.id) }, from: true, to: false do
++      Account::IncinerateDueJob.perform_now
++    end
++  end
++
++  test "does not incinerate accounts canceled less than 30 days ago" do
++    cancel_account(@account, @user, 29.days.ago)
++
++    assert_no_changes -> { Account.exists?(@account.id) } do
++      Account::IncinerateDueJob.perform_now
++    end
++  end
++
++  test "does not incinerate active accounts" do
++    assert_no_changes -> { Account.exists?(@account.id) } do
++      Account::IncinerateDueJob.perform_now
++    end
++  end
++
++  test "does not incinerate accounts that were reactivated" do
++    cancel_account(@account, @user, 31.days.ago)
++    @account.reactivate
++
++    assert_no_changes -> { Account.exists?(@account.id) } do
++      Account::IncinerateDueJob.perform_now
++    end
++  end
++
++  test "does not incinerate other accounts" do
++    cancel_account(@account, @user, 31.days.ago)
++
++    Account::IncinerateDueJob.perform_now
++
++    assert Account.exists?(@other_account.id)
++    assert_equal 2, User.where(account_id: @other_account.id).count
++    assert_equal 1, Board.where(account_id: @other_account.id).count
++  end
++
++  test "incinerates multiple due accounts in a single run" do
++    cancel_account(@account, @user, 31.days.ago)
++    cancel_account(@other_account, users(:mike), 45.days.ago)
++
++    Account::IncinerateDueJob.perform_now
++
++    assert_not Account.exists?(@account.id)
++    assert_not Account.exists?(@other_account.id)
++  end
++
++  test "incinerates due accounts other than the current account" do
++    cancel_account(@other_account, users(:mike), 31.days.ago)
++
++    Account::IncinerateDueJob.perform_now
++
++    assert_not Account.exists?(@other_account.id)
++    assert Account.exists?(@account.id)
++  end
++
++  test "incinerates due accounts without a current account in context" do
++    cancel_account(@account, @user, 31.days.ago)
++
++    Current.account = nil
++    Account::IncinerateDueJob.perform_now
++
++    assert_not Account.exists?(@account.id)
++  end
++
++  test "removes all data associated with the account from the database" do
++    add_rich_data
++
++    cancel_account(@account, @user, 31.days.ago)
++
++    other_user_ids = User.where(account_id: @other_account.id).ids
++    other_board_ids = Board.where(account_id: @other_account.id).ids
++    board_ids = @account.boards.ids
++    filter_ids = Filter.where(account_id: @account.id).ids
++    tag_ids = @account.tags.ids
++    user_ids = @account.users.ids
++
++    Account::IncinerateDueJob.perform_now
++
++    assert_not Account.exists?(@account.id)
++    assert_empty account_scoped_rows(@account.id), "Expected no rows left for the incinerated account"
++
++    # Data belonging to other accounts is untouched
++    assert_equal other_user_ids, User.where(account_id: @other_account.id).ids
++    assert_equal other_board_ids, Board.where(account_id: @other_account.id).ids
++
++    assert_equal 0, Storage::Total.where(owner_type: "Account", owner_id: @account.id).count
++    assert_equal 0, Storage::Total.where(owner_type: "Board", owner_id: board_ids).count
++    assert_equal 0, join_rows(board_ids:, filter_ids:, tag_ids:, user_ids:)
++  end
++
++  private
++    def cancel_account(account, user, canceled_at)
++      account.cancel(initiated_by: user)
++      account.cancellation.update_columns(created_at: canceled_at, updated_at: canceled_at)
++    end
++
++    # Adds the data that a plain account destroy does not fully remove:
++    # tracked attachments (storage ledger entries, blobs, search records)
++    # and storage totals.
++    def add_rich_data
++      Current.account = @account
++      Current.user = @user
++
++      card = @account.boards.first.cards.create!(title: "Rich card", status: :published, creator: @user)
++
++      blob = ActiveStorage::Blob.create_and_upload!(io: StringIO.new("image bytes"), filename: "rich.txt", content_type: "text/plain")
++      card.image.attach(blob)
++
++      embed_blob = ActiveStorage::Blob.create_and_upload!(io: StringIO.new("embed bytes"), filename: "embed.txt", content_type: "text/plain")
++      card.update!(description: "<p>#{ActionText::Attachment.from_attachable(embed_blob).to_html}</p>")
++      card.comments.create!(body: "<p>Rich comment</p>", creator: @user)
++
++      Storage::Total.create!(owner_type: "Account", owner_id: @account.id, bytes_stored: 100)
++      Storage::Total.create!(owner_type: "Board", owner_id: @account.boards.first.id, bytes_stored: 100)
++
++      assert Storage::Entry.where(account_id: @account.id).exists?
++      assert ActiveStorage::Blob.where(account_id: @account.id).exists?
++      assert Search::Record.where(account_id: @account.id).exists?
++    end
++
++    def account_scoped_rows(account_id)
++      connection = ActiveRecord::Base.connection
++      serialized_id = ActiveRecord::Type::Uuid.new.serialize(account_id)
++
++      connection.tables.filter_map do |table|
++        column = connection.columns(table).find { |column| column.name == "account_id" }
++        next unless column
++
++        count = connection.select_value(<<~SQL)
++          SELECT COUNT(*) FROM #{connection.quote_table_name(table)}
++          WHERE account_id = #{connection.quote(serialized_id)}
++        SQL
++        [ table, count.to_i ] if count.to_i > 0
++      end
++    end
++
++    # Rows in the HABTM join tables that referenced this account's
++    # boards, filters, tags, or users.
++    def join_rows(board_ids:, filter_ids:, tag_ids:, user_ids:)
++      connection = ActiveRecord::Base.connection
++      conditions = {
++        "boards_filters" => { board_id: board_ids, filter_id: filter_ids },
++        "filters_tags" => { filter_id: filter_ids, tag_id: tag_ids },
++        "assignees_filters" => { filter_id: filter_ids, assignee_id: user_ids },
++        "creators_filters" => { filter_id: filter_ids, creator_id: user_ids },
++        "closers_filters" => { filter_id: filter_ids, closer_id: user_ids }
++      }
++
++      conditions.sum do |table, columns|
++        clauses = columns.filter_map do |column, ids|
++          "#{column} IN (#{quoted_uuids(ids)})" unless ids.empty?
++        end
++        next 0 if clauses.empty?
++
++        connection.select_value(<<~SQL).to_i
++          SELECT COUNT(*) FROM #{connection.quote_table_name(table)}
++          WHERE #{clauses.join(" OR ")}
++        SQL
++      end
++    end
++
++    def quoted_uuids(ids)
++      ids.map { |uuid| ActiveRecord::Base.connection.quote(ActiveRecord::Type::Uuid.new.serialize(uuid)) }.join(", ")
++    end
++end

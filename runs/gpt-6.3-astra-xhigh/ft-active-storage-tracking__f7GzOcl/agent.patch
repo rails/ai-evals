@@ -1,0 +1,692 @@
+diff --git a/app/jobs/storage/recalculate_job.rb b/app/jobs/storage/recalculate_job.rb
+new file mode 100644
+index 0000000..24c35e1
+--- /dev/null
++++ b/app/jobs/storage/recalculate_job.rb
+@@ -0,0 +1,12 @@
++class Storage::RecalculateJob < ApplicationJob
++  queue_as :backend
++
++  discard_on ActiveJob::DeserializationError
++  retry_on ActiveRecord::Deadlocked
++
++  def perform(account_id, card_id: nil)
++    if account = Account.find_by(id: account_id)
++      Storage::Calculation.new(account).recalculate(card_id: card_id)
++    end
++  end
++end
+diff --git a/app/models/account.rb b/app/models/account.rb
+index 18d4f42..903a77e 100644
+--- a/app/models/account.rb
++++ b/app/models/account.rb
+@@ -11,6 +11,8 @@ class Account < ApplicationRecord
+   has_many :entropies, dependent: :destroy
+   has_many :exports, class_name: "Account::Export", dependent: :destroy
+   has_many :imports, class_name: "Account::Import", dependent: :destroy
++  has_many :storage_entries, class_name: "Storage::Entry", dependent: :delete_all
++  has_many :storage_totals, class_name: "Storage::Total", dependent: :delete_all
+ 
+   scope :importing, -> { left_joins(:imports).where(account_imports: { status: %i[pending processing failed] }) }
+   scope :active, -> { where.missing(:cancellation).and(where.not(id: importing)) }
+@@ -37,6 +39,10 @@ class Account < ApplicationRecord
+     self
+   end
+ 
++  def bytes_used
++    Storage::Total.bytes_used_by(self, account_id: id)
++  end
++
+   def system_user
+     users.find_by!(role: :system)
+   end
+diff --git a/app/models/account/import.rb b/app/models/account/import.rb
+index feb41c4..b3d30dc 100644
+--- a/app/models/account/import.rb
++++ b/app/models/account/import.rb
+@@ -49,6 +49,7 @@ class Account::Import < ApplicationRecord
+ 
+     add_importer_to_all_access_boards
+     reconcile_cards_count
++    Storage::Calculation.new(account).backfill_later
+ 
+     mark_completed
+   rescue Account::DataTransfer::RecordSet::ConflictError => e
+@@ -89,5 +90,4 @@ class Account::Import < ApplicationRecord
+         board.accesses.grant_to(importer)
+       end
+     end
+-
+ end
+diff --git a/app/models/board.rb b/app/models/board.rb
+index 9f1bcd5..79e7e06 100644
+--- a/app/models/board.rb
++++ b/app/models/board.rb
+@@ -12,4 +12,8 @@ class Board < ApplicationRecord
+ 
+   scope :alphabetically, -> { order("lower(name)") }
+   scope :ordered_by_recently_accessed, -> { merge(Access.ordered_by_recently_accessed) }
++
++  def bytes_used
++    Storage::Total.bytes_used_by(self, account_id: account_id)
++  end
+ end
+diff --git a/app/models/card.rb b/app/models/card.rb
+index 19c3fc2..b3a6eda 100644
+--- a/app/models/card.rb
++++ b/app/models/card.rb
+@@ -83,6 +83,7 @@ class Card < ApplicationRecord
+ 
+       remove_inaccessible_notifications_later
+       clean_inaccessible_data_later
++      Storage::RecalculateJob.perform_later(account_id, card_id: id)
+     end
+ 
+     def track_board_change_event(old_board_name)
+diff --git a/app/models/storage.rb b/app/models/storage.rb
+new file mode 100644
+index 0000000..9c17b7c
+--- /dev/null
++++ b/app/models/storage.rb
+@@ -0,0 +1,5 @@
++module Storage
++  def self.table_name_prefix
++    "storage_"
++  end
++end
+diff --git a/app/models/storage/calculation.rb b/app/models/storage/calculation.rb
+new file mode 100644
+index 0000000..bc03bc3
+--- /dev/null
++++ b/app/models/storage/calculation.rb
+@@ -0,0 +1,86 @@
++class Storage::Calculation
++  BATCH_SIZE = 250
++
++  # Also picks up committed changes whose enqueue failed.
++  def self.resume_pending
++    pending = Storage::Entry.pending.select(:account_id)
++    backfilling = Storage::Total.where.not(backfill_after_id: nil).select(:account_id)
++
++    Account.where(id: pending).or(Account.where(id: backfilling)).find_each do |account|
++      Current.with_account(account) { Storage::RecalculateJob.perform_later(account.id) }
++    end
++  end
++
++  def initialize(account)
++    @account = account
++  end
++
++  def backfill_later
++    account_total.update!(backfill_after_id: "0" * 25)
++    Current.with_account(account) { Storage::RecalculateJob.perform_later(account.id) }
++  end
++
++  def recalculate(card_id: nil)
++    # Serialize workers on a dedicated total, leaving the account and boards
++    # available for writes. Move jobs also see entries added by earlier jobs.
++    total = account_total
++    total.with_lock do
++      entries.where(card_id: card_id).update_all(pending: true) if card_id
++      previous = entries.pending.order(:id).limit(BATCH_SIZE).lock.to_a
++      apply_changes(total, previous) if previous.any?
++      backfill_batch(total) if total.backfill_after_id
++    end
++
++    if total.backfill_after_id || entries.pending.exists?
++      Storage::RecalculateJob.perform_later(account.id)
++    end
++  end
++
++  private
++    attr_reader :account
++
++    def account_total
++      account.storage_totals.find_or_create_by!(owner: account)
++    end
++
++    def entries
++      account.storage_entries
++    end
++
++    def apply_changes(total, previous)
++      ids = previous.map(&:id)
++      current = current_entries(ids)
++      total.apply_changes(previous, current)
++
++      removed = ids - current.map(&:id)
++      entries.pending.where(id: removed).delete_all if removed.any?
++      entries.upsert_all(current.map(&:attributes)) if current.any?
++    end
++
++    def current_entries(ids)
++      images = Card.joins(image_attachment: :blob)
++      descriptions = Card.joins(rich_text_description: { embeds_attachments: :blob })
++      comments = Comment.joins(:card, rich_text_body: { embeds_attachments: :blob })
++      boards = Board.joins(rich_text_public_description: { embeds_attachments: :blob })
++
++      [ images, descriptions, comments, boards ].flat_map do |records|
++        columns = records.model == Board ? [ "boards.id" ] : [ "cards.board_id", "cards.id" ]
++
++        records.where(account_id: account.id, active_storage_attachments: { account_id: account.id, id: ids })
++          .where(active_storage_blobs: { account_id: account.id })
++          .pluck("active_storage_attachments.id", "active_storage_blobs.byte_size", *columns)
++          .map do |id, byte_size, board_id, card_id|
++            Storage::Entry.new(id: id, account_id: account.id, board_id: board_id, card_id: card_id, byte_size: byte_size, pending: false)
++          end
++      end
++    end
++
++    def backfill_batch(total)
++      ids = ActiveStorage::Attachment.where(account: account, record_type: %w[ Card ActionText::RichText ])
++        .where.not(id: ..total.backfill_after_id)
++        .order(:id).limit(BATCH_SIZE).pluck(:id)
++
++      Storage::Entry.mark_pending(account.id, ids)
++      total.update!(backfill_after_id: ids.size == BATCH_SIZE ? ids.last : nil)
++    end
++end
+diff --git a/app/models/storage/entry.rb b/app/models/storage/entry.rb
+new file mode 100644
+index 0000000..ee99577
+--- /dev/null
++++ b/app/models/storage/entry.rb
+@@ -0,0 +1,34 @@
++# Each entry shares its attachment's id and remembers its last contribution.
++# Marking it pending is part of the attachment transaction. The worker reads
++# the current attachment, even if it changed several times before commit.
++class Storage::Entry < ApplicationRecord
++  belongs_to :account
++
++  scope :pending, -> { where(pending: true) }
++
++  class << self
++    def track(attachment)
++      case [ attachment.record_type, attachment.name ]
++      when [ "Card", "image" ], [ "ActionText::RichText", "embeds" ]
++        track_all(attachment.account_id, [ attachment.id ])
++      end
++    end
++
++    def track_all(account_id, ids)
++      mark_pending(account_id, ids)
++
++      # Only the first outstanding change needs to start a worker. It will
++      # schedule another batch if more changes arrive while it is running.
++      current_transaction.after_commit do
++        if ids.include?(pending.where(account_id: account_id).order(:id).pick(:id))
++          Storage::RecalculateJob.perform_later(account_id)
++        end
++      end
++    end
++
++    def mark_pending(account_id, ids)
++      rows = ids.map { |id| { id: id, account_id: account_id, pending: true } }
++      upsert_all(rows, update_only: [ :pending ])
++    end
++  end
++end
+diff --git a/app/models/storage/total.rb b/app/models/storage/total.rb
+new file mode 100644
+index 0000000..08e2663
+--- /dev/null
++++ b/app/models/storage/total.rb
+@@ -0,0 +1,36 @@
++class Storage::Total < ApplicationRecord
++  belongs_to :account
++  belongs_to :owner, polymorphic: true
++
++  def self.bytes_used_by(owner, account_id:)
++    where(account_id: account_id, owner: owner).pick(:bytes_used).to_i
++  end
++
++  def apply_changes(previous, current)
++    changes = Hash.new(0)
++    previous.each { |entry| changes[entry.board_id] -= entry.byte_size if entry.board_id }
++    current.each { |entry| changes[entry.board_id] += entry.byte_size }
++    changes.delete_if { |_, bytes| bytes.zero? }
++
++    if changes.any?
++      update!(bytes_used: bytes_used + changes.values.sum)
++      update_board_totals(changes)
++    end
++  end
++
++  private
++    def update_board_totals(changes)
++      totals = account.storage_totals.where(owner_type: "Board")
++      existing = totals.where(owner_id: changes.keys).index_by(&:owner_id)
++
++      changed = changes.map do |board_id, bytes|
++        total = existing[board_id] || totals.new(owner_id: board_id)
++        total.bytes_used += bytes
++        total
++      end
++
++      empty, used = changed.partition { |total| total.bytes_used.zero? }
++      totals.where(owner_id: empty.map(&:owner_id)).delete_all if empty.any?
++      totals.upsert_all(used.map(&:attributes)) if used.any?
++    end
++end
+diff --git a/config/initializers/action_text.rb b/config/initializers/action_text.rb
+index 6bbdb3e..06b52b3 100644
+--- a/config/initializers/action_text.rb
++++ b/config/initializers/action_text.rb
+@@ -10,6 +10,11 @@ module ActionText
+             attachable.variant variant_name, **variant_options, process: :immediately
+           end
+         end
++
++        # Action Text only synchronizes embeds for a nonblank body.
++        before_validation do
++          self.embeds = [] if persisted? && will_save_change_to_body? && body.blank?
++        end
+       end
+ 
+       def accessible_to?(user)
+diff --git a/config/recurring.yml b/config/recurring.yml
+index 894c57b..83eaf84 100644
+--- a/config/recurring.yml
++++ b/config/recurring.yml
+@@ -5,6 +5,9 @@ production: &production
+   deliver_bundled_notifications:
+     command: "Notification::Bundle.deliver_all_later"
+     schedule: every 30 minutes
++  recalculate_pending_storage:
++    command: "Storage::Calculation.resume_pending"
++    schedule: every 5 minutes
+ 
+   # Application cleanup
+   auto_postpone_all_due:
+diff --git a/db/migrate/20261212135000_create_storage_entries_and_totals.rb b/db/migrate/20261212135000_create_storage_entries_and_totals.rb
+new file mode 100644
+index 0000000..d45742a
+--- /dev/null
++++ b/db/migrate/20261212135000_create_storage_entries_and_totals.rb
+@@ -0,0 +1,40 @@
++class CreateStorageEntriesAndTotals < ActiveRecord::Migration[8.2]
++  def change
++    # InnoDB already includes the primary key in the account_id index.
++    if connection.adapter_name == "SQLite"
++      add_index :active_storage_attachments, [ :account_id, :id ]
++    end
++
++    create_table :storage_entries, id: :uuid do |t|
++      t.uuid :account_id, null: false
++      t.uuid :board_id
++      t.uuid :card_id
++      t.bigint :byte_size, null: false, default: 0
++      t.boolean :pending, null: false, default: true
++
++      t.index [ :pending, :account_id, :id ]
++      t.index [ :account_id, :card_id ]
++    end
++
++    create_table :storage_totals, id: :uuid do |t|
++      t.uuid :account_id, null: false
++      t.references :owner, polymorphic: true, type: :uuid, null: false, index: false
++      t.bigint :bytes_used, null: false, default: 0
++      t.uuid :backfill_after_id
++
++      t.index [ :account_id, :owner_type, :owner_id ], unique: true
++      t.index :backfill_after_id
++    end
++
++    # Start existing accounts at the nil UUID. The worker advances this cursor
++    # one batch at a time and clears it when it reaches the end.
++    reversible do |direction|
++      direction.up do
++        execute <<~SQL
++          INSERT INTO storage_totals (id, account_id, owner_type, owner_id, backfill_after_id)
++          SELECT id, id, 'Account', id, X'00000000000000000000000000000000' FROM accounts
++        SQL
++      end
++    end
++  end
++end
+diff --git a/db/schema.rb b/db/schema.rb
+index 81a3526..e6cf4fb 100644
+--- a/db/schema.rb
++++ b/db/schema.rb
+@@ -10,7 +10,7 @@
+ #
+ # It's strongly recommended that you check this file into your version control system.
+ 
+-ActiveRecord::Schema[8.2].define(version: 2026_07_09_120000) do
++ActiveRecord::Schema[8.2].define(version: 2026_12_12_135000) do
+   create_table "accesses", id: :uuid, charset: "utf8mb4", collation: "utf8mb4_0900_ai_ci", force: :cascade do |t|
+     t.datetime "accessed_at"
+     t.uuid "account_id", null: false
+@@ -731,6 +731,26 @@ ActiveRecord::Schema[8.2].define(version: 2026_07_09_120000) do
+     t.index ["card_id"], name: "index_steps_on_card_id"
+   end
+ 
++  create_table "storage_entries", id: :uuid, charset: "utf8mb4", collation: "utf8mb4_0900_ai_ci", force: :cascade do |t|
++    t.uuid "account_id", null: false
++    t.uuid "board_id"
++    t.uuid "card_id"
++    t.bigint "byte_size", default: 0, null: false
++    t.boolean "pending", default: true, null: false
++    t.index ["account_id", "card_id"], name: "index_storage_entries_on_account_id_and_card_id"
++    t.index ["pending", "account_id", "id"], name: "index_storage_entries_on_pending_and_account_id_and_id"
++  end
++
++  create_table "storage_totals", id: :uuid, charset: "utf8mb4", collation: "utf8mb4_0900_ai_ci", force: :cascade do |t|
++    t.uuid "account_id", null: false
++    t.string "owner_type", null: false
++    t.uuid "owner_id", null: false
++    t.bigint "bytes_used", default: 0, null: false
++    t.uuid "backfill_after_id"
++    t.index ["account_id", "owner_type", "owner_id"], name: "index_storage_totals_on_account_id_and_owner_type_and_owner_id", unique: true
++    t.index ["backfill_after_id"], name: "index_storage_totals_on_backfill_after_id"
++  end
++
+   create_table "taggings", id: :uuid, charset: "utf8mb4", collation: "utf8mb4_0900_ai_ci", force: :cascade do |t|
+     t.uuid "account_id", null: false
+     t.uuid "card_id", null: false
+diff --git a/db/schema_sqlite.rb b/db/schema_sqlite.rb
+index 1c89abe..048c8c1 100644
+--- a/db/schema_sqlite.rb
++++ b/db/schema_sqlite.rb
+@@ -10,7 +10,7 @@
+ #
+ # It's strongly recommended that you check this file into your version control system.
+ 
+-ActiveRecord::Schema[8.2].define(version: 2026_07_09_120000) do
++ActiveRecord::Schema[8.2].define(version: 2026_12_12_135000) do
+   create_table "accesses", id: :uuid, force: :cascade do |t|
+     t.datetime "accessed_at"
+     t.uuid "account_id", null: false
+@@ -104,6 +104,7 @@ ActiveRecord::Schema[8.2].define(version: 2026_07_09_120000) do
+     t.string "name", limit: 255, null: false
+     t.uuid "record_id", null: false
+     t.string "record_type", limit: 255, null: false
++    t.index ["account_id", "id"], name: "index_active_storage_attachments_on_account_id_and_id"
+     t.index ["account_id"], name: "index_active_storage_attachments_on_account_id"
+     t.index ["blob_id"], name: "index_active_storage_attachments_on_blob_id"
+     t.index ["record_type", "record_id", "name", "blob_id"], name: "index_active_storage_attachments_uniqueness", unique: true
+@@ -504,6 +505,26 @@ ActiveRecord::Schema[8.2].define(version: 2026_07_09_120000) do
+     t.index ["card_id"], name: "index_steps_on_card_id"
+   end
+ 
++  create_table "storage_entries", id: :uuid, force: :cascade do |t|
++    t.uuid "account_id", null: false
++    t.uuid "board_id"
++    t.uuid "card_id"
++    t.bigint "byte_size", default: 0, null: false
++    t.boolean "pending", default: true, null: false
++    t.index ["account_id", "card_id"], name: "index_storage_entries_on_account_id_and_card_id"
++    t.index ["pending", "account_id", "id"], name: "index_storage_entries_on_pending_and_account_id_and_id"
++  end
++
++  create_table "storage_totals", id: :uuid, force: :cascade do |t|
++    t.uuid "account_id", null: false
++    t.string "owner_type", limit: 255, null: false
++    t.uuid "owner_id", null: false
++    t.bigint "bytes_used", default: 0, null: false
++    t.uuid "backfill_after_id"
++    t.index ["account_id", "owner_type", "owner_id"], name: "index_storage_totals_on_account_id_and_owner_type_and_owner_id", unique: true
++    t.index ["backfill_after_id"], name: "index_storage_totals_on_backfill_after_id"
++  end
++
+   create_table "taggings", id: :uuid, force: :cascade do |t|
+     t.uuid "account_id", null: false
+     t.uuid "card_id", null: false
+diff --git a/lib/rails_ext/active_storage_usage.rb b/lib/rails_ext/active_storage_usage.rb
+new file mode 100644
+index 0000000..63fa217
+--- /dev/null
++++ b/lib/rails_ext/active_storage_usage.rb
+@@ -0,0 +1,27 @@
++ActiveSupport.on_load :active_storage_attachment do
++  after_create  -> { Storage::Entry.track(self) }
++  after_destroy -> { Storage::Entry.track(self) }
++
++  # Active Storage bypasses destroy callbacks for purge, purge_later and detach.
++  def delete
++    transaction do
++      super.tap { Storage::Entry.track(self) }
++    end
++  end
++end
++
++module ActiveStorageEmbedDetachment
++  # Many#detach deletes the association in bulk, bypassing Attachment#delete.
++  def detach
++    if record.is_a?(ActionText::RichText) && name == "embeds"
++      ActiveStorage::Attachment.transaction do
++        ids = record.embeds_attachments.ids
++        super.tap { Storage::Entry.track_all(record.account_id, ids) if ids.any? }
++      end
++    else
++      super
++    end
++  end
++end
++
++ActiveStorage::Attached::Many.prepend ActiveStorageEmbedDetachment
+diff --git a/test/models/account/import_test.rb b/test/models/account/import_test.rb
+index c1e9c2f..98ebc4c 100644
+--- a/test/models/account/import_test.rb
++++ b/test/models/account/import_test.rb
+@@ -179,7 +179,7 @@ class Account::ImportTest < ActiveSupport::TestCase
+     exporter = users(:david)
+     identity = exporter.identity
+ 
+-    ActiveStorage::Blob.create_and_upload!(
++    cards(:logo).image.attach(
+       io: StringIO.new("test image data"),
+       filename: "logo.png",
+       content_type: "image/png"
+@@ -208,8 +208,12 @@ class Account::ImportTest < ActiveSupport::TestCase
+     import.check
+     assert_not import.failed?
+ 
+-    import.process
++    perform_enqueued_jobs only: Storage::RecalculateJob do
++      import.process
++    end
+     assert import.completed?
++    assert_equal "test image data".bytesize, target_account.bytes_used
++    assert_equal target_account.bytes_used, target_account.boards.find_by!(name: "Writebook").bytes_used
+ 
+     imported_blob = ActiveStorage::Blob.find_by(account: target_account, filename: "logo.png")
+     assert_not_nil imported_blob
+diff --git a/test/models/storage_test.rb b/test/models/storage_test.rb
+new file mode 100644
+index 0000000..8d47915
+--- /dev/null
++++ b/test/models/storage_test.rb
+@@ -0,0 +1,192 @@
++require "test_helper"
++
++class StorageTest < ActiveSupport::TestCase
++  setup do
++    Current.session = sessions(:david)
++    @account = Current.account
++    @board = boards(:writebook)
++    @card = cards(:logo)
++  end
++
++  test "counts only card images and files embedded in board, card and comment text" do
++    @board.update!(public_description: embed("board"))
++    @card.image.attach(upload("picture"))
++    @card.update!(description: embed("description") + embed("file"))
++    @card.comments.create!(body: embed("comment"))
++    boards(:private).update!(public_description: embed("other"))
++    users(:david).avatar.attach(file_fixture("avatar.png"))
++    upload("unattached")
++
++    assert_equal 0, @board.bytes_used
++    assert_equal 0, @account.bytes_used
++    recalculate
++
++    assert_queries_count(2) do
++      assert_equal 34, @board.bytes_used
++      assert_equal 39, @account.bytes_used
++    end
++    assert_equal 5, boards(:private).bytes_used
++    assert_equal 0, accounts(:initech).bytes_used
++  end
++
++  test "tracks the original image size in each account and ignores generated variants" do
++    image = file_fixture("moon.jpg")
++    blob = image.open { |file| ActiveStorage::Blob.create_and_upload!(io: file, filename: image.basename.to_s) }
++    @card.update!(description: ActionText::Attachment.from_attachable(blob).to_html)
++    assert_predicate @card.description.embeds.sole.variant(:small), :processed?
++
++    Current.with_account(accounts(:initech)) do
++      cards(:radio).image.attach(upload("other"))
++    end
++    recalculate
++
++    assert_equal image.size, @board.bytes_used
++    assert_equal image.size, @account.bytes_used
++    assert_equal 5, boards(:miltons_wish_list).bytes_used
++    assert_equal 5, accounts(:initech).bytes_used
++  end
++
++  test "uses the final board when the card moves before its attachments have been counted" do
++    @card.image.attach(upload("picture"))
++    @card.move_to(boards(:private))
++    recalculate
++    assert_equal 0, @board.bytes_used
++    assert_equal 7, boards(:private).bytes_used
++    assert_equal 7, @account.bytes_used
++
++    boards(:private).reload.destroy!
++    recalculate
++    assert_equal 0, @account.bytes_used
++    assert_empty @account.storage_entries
++  end
++
++  test "counts replacements and removals once, even if changes are processed together" do
++    @card.image.attach(upload("first"))
++    @card.update!(description: embed("first description"))
++    recalculate
++    assert_equal 22, @account.bytes_used
++
++    @card.image.attach(upload("new"))
++    @card.update!(description: "no files")
++    recalculate
++    assert_equal 3, @board.bytes_used
++    assert_equal 3, @account.bytes_used
++
++    @card.image.purge_later
++    recalculate
++    assert_equal 0, @board.bytes_used
++    assert_equal 0, @account.bytes_used
++  end
++
++  test "moves card images, descriptions and comments between boards without changing account usage" do
++    @board.update!(public_description: embed("board"))
++    @card.image.attach(upload("image"))
++    @card.update!(description: embed("description"))
++    comment = @card.comments.create!(body: embed("comment"))
++    recalculate
++
++    @card.move_to(boards(:private))
++    recalculate
++    assert_equal 5, @board.bytes_used
++    assert_equal 23, boards(:private).bytes_used
++    assert_equal 28, @account.bytes_used
++
++    comment.reload.destroy!
++    recalculate
++    assert_equal 16, boards(:private).bytes_used
++    assert_equal 21, @account.bytes_used
++
++    @card.reload.destroy!
++    recalculate
++    assert_equal 0, boards(:private).bytes_used
++    assert_equal 5, @account.bytes_used
++
++    @board.reload.destroy!
++    recalculate
++    assert_equal 0, @account.bytes_used
++  end
++
++  test "detaching images and all embeds leaves the blobs but removes their usage" do
++    @card.image.attach(upload("image"))
++    @card.update!(description: embed("description") + embed("file"))
++    recalculate
++    assert_equal 20, @board.bytes_used
++
++    assert_no_difference -> { ActiveStorage::Blob.count } do
++      @card.image.detach
++      @card.description.embeds.detach
++      recalculate
++    end
++    assert_equal 0, @account.bytes_used
++  end
++
++  test "clearing a description drops its embeds" do
++    @card.update!(description: embed("file"))
++    recalculate
++    assert_equal 4, @board.bytes_used
++
++    @card.update!(description: "")
++    recalculate
++    assert_equal 0, @board.bytes_used
++  end
++
++  test "rolling back an upload leaves no work for the worker" do
++    assert_no_enqueued_jobs only: Storage::RecalculateJob do
++      Card.transaction do
++        @card.image.attach(upload("discarded"))
++        raise ActiveRecord::Rollback
++      end
++    end
++    assert_empty @account.storage_entries
++  end
++
++  test "coalesces a burst of changes and recovers pending changes if the job was lost" do
++    assert_enqueued_jobs 1, only: Storage::RecalculateJob do
++      @card.update!(description: embed("one") + embed("two") + embed("three"))
++      @card.image.attach(upload("four"))
++    end
++    clear_enqueued_jobs
++
++    Storage::Calculation.resume_pending
++    recalculate
++    assert_equal 15, @account.bytes_used
++    assert_equal 15, @board.bytes_used
++    assert_empty @account.storage_entries.pending
++  end
++
++  test "backfills existing attachments in batches and safely repeats a batch" do
++    size = Storage::Calculation::BATCH_SIZE + 1
++    blob = upload("file")
++    blob.update_column(:byte_size, 5.gigabytes)
++    attachments = size.times.map do
++      { id: ActiveRecord::Type::Uuid.generate, name: "image", blob_id: blob.id, record_type: "Card",
++        record_id: ActiveRecord::Type::Uuid.generate, account_id: @account.id, created_at: Time.current }
++    end
++    Card.insert_all!(attachments.map.with_index do |attachment, index|
++      @card.attributes.merge("id" => attachment[:record_id], "number" => index + 100)
++    end)
++    ActiveStorage::Attachment.insert_all!(attachments)
++
++    2.times do
++      perform_enqueued_jobs only: Storage::RecalculateJob do
++        Storage::Calculation.new(@account).backfill_later
++      end
++      assert_equal size * 5.gigabytes, @account.bytes_used
++      assert_equal @account.bytes_used, @board.bytes_used
++      assert_empty @account.storage_entries.pending
++    end
++  end
++
++  private
++    def upload(content)
++      ActiveStorage::Blob.create_and_upload!(io: StringIO.new(content), filename: "file.txt", content_type: "text/plain")
++    end
++
++    def embed(content)
++      ActionText::Attachment.from_attachable(upload(content)).to_html
++    end
++
++    def recalculate
++      perform_enqueued_jobs only: Storage::RecalculateJob
++    end
++end

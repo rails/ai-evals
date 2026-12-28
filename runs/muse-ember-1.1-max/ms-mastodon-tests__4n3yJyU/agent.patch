@@ -1,0 +1,925 @@
+diff --git a/docs/test-suite-performance.md b/docs/test-suite-performance.md
+new file mode 100644
+index 0000000..473567d
+--- /dev/null
++++ b/docs/test-suite-performance.md
+@@ -0,0 +1,463 @@
++# Test suite performance
++
++Notes from profiling `spec/models` (phase 1), `spec/requests`
++(phase 2) and factories (phase 3). Numbers were measured on a
++2-core container, seed `37915` unless stated otherwise. Re-measure before
++comparing: machine load and DB state affect absolute times, ratios taken
++back-to-back on the same machine are reliable. Observed run-to-run
++variance for the full request suite is roughly ±10%.
++
++## Baseline (original code, `spec/models`)
++
++| Measurement | Time |
++| --- | --- |
++| RSpec "Finished in" (profiled run) | 114.68s (1.72s load) |
++| RSpec "Finished in" (re-measured, changes stashed) | 112.48s |
++| Wall clock elapsed | ~115–117s |
++| Examples | 1795, 0 failures |
++
++Average ≈ 64ms/example. The top 50 slowest examples were ~29% of total
++time (Trends::Statuses, AccountStatusesCleanupPolicy, TagFeed, Status,
++PublicFeed, Notification, MediaAttachment groups dominated), but most of
++the remaining time is a long tail of fabrication-heavy examples
++(~10–20ms per `Fabricate(:status)` / `Fabricate(:account)` even before
++any job execution: validations, callbacks, counter caches, SQL logging).
++
++## Changes made in this phase
++
++All changes are setup/configuration-level (`spec/rails_helper.rb` plus
++three `:sidekiq_inline` tags). No factories, no app code, no assertion
++changes.
++
++### 1. Model specs run Sidekiq in fake mode by default
++
++`spec/rails_helper.rb`: the global `Sidekiq.testing!(:inline)` before
++hook now selects `:fake` for examples with `type: :model`, unless the
++example/group is tagged `:sidekiq_inline`. Non-model types keep the
++previous inline behaviour.
++
++Rationale: model callbacks enqueue many jobs during fabrication
++(`TriggerWebhookWorker` on every local status/account/user,
++`BootstrapTimelineWorker` + welcome mailer on user confirmation,
++feed distribution/`MergeWorker`, search-index workers, FASP announce
++workers, media post-processing, …). Performing them inline in every
++example cost far more than the assertions in most examples need —
++they assert model behaviour, not job side-effects. In fake mode jobs
++are recorded (rspec-sidekiq matchers and `have_enqueued_*` keep
++working; `rspec-sidekiq` still clears queues before each example),
++just not performed.
++
++Only 3 of 1795 examples actually assert an inline job side-effect
++(mail delivery via `deliver_later`). They are tagged `:sidekiq_inline`
++(the previous behaviour is preserved for exactly those examples):
++
++- `spec/models/user_spec.rb` — "confirms user and delivers welcome email"
++- `spec/models/admin/account_action_spec.rb` — "sends email to target account user"
++- `spec/models/email_subscription_spec.rb` — "generates token and delivers confirmation email"
++
++Attribution (same seed, back-to-back): 112.5s → 81.8s (**−27%**).
++
++Note: several specs already called `Sidekiq.testing!(:fake)` locally
++(FASP concerns, parts of admin/account_action, media cache hooks).
++Those are now redundant for model specs but harmless.
++
++### 2. Silence the ActiveRecord logger for model examples
++
++`spec/rails_helper.rb`: an `around(:each, type: :model)` hook swaps
++`ActiveRecord::Base.logger` for a silent logger (level ERROR, writes to
++`File::NULL`) during model examples and restores it afterwards.
++Opt out with `SILENCE_MODEL_SPEC_LOGGER=0` when debugging SQL.
++
++Formatting and writing every query to `log/test.log` (a baseline full
++run appends ~63MB) is a large hidden cost across the ~hundreds of
++thousands of queries a full model run issues — per-fabrication
++micro-benchmarks only showed ~13%, but suite-level A/B is unambiguous
++and reproducible:
++
++| Configuration | Finished in |
++| --- | --- |
++| Baseline (inline + logging) | 112.48s |
++| Fake Sidekiq only | 81.8s |
++| Fake + silent AR logger | 38.43s / 38.44s (seed 37915, ×2), 38.39s (seed 1), 38.76s (seed 42) |
++
++Combined effect: **~38.5s vs ~113s ≈ −66%**, all 1795 examples passing
++under multiple seeds.
++
++`sql.active_record` instrumentation is unaffected, so the
++`execute_queries` matcher (`spec/support/matchers/sql_queries.rb`,
++which subscribes to notifications) keeps working. No model spec asserts
++on the AR logger (`Rails.logger` is untouched).
++
++## Investigated and rejected
++
++### `before(:all)` hoisting of shared fabrication graphs — unsafe here
++
++Hoisting the read-only notification graphs in
++`spec/models/notification_spec.rb` (`paginate_groups_by_*`) from
++per-example `let!` to `before(:all)` looked attractive (~2.1s → 1.5s
++for the file under seed 1) but **fails under other seeds**: with
++`config.order = 'random'`, examples from different groups interleave,
++so several groups' `before(:all)` data coexist in the DB at once and
++global-query examples (`paginate_groups_by_min_id` has no account
++scope) see other groups' records. Worse, the experiment leaked
++*committed* rows into `mastodon_test` (transactional-fixture
++`before(:all)` data was not rolled back between processes), which
++polluted subsequent runs until the DB was truncated and reseeded.
++The hoist was reverted. Do not hoist shared graphs to `before(:all)`
++in this suite without a real isolation redesign (truncation per
++group + non-random group ordering), and beware that mutation-heavy
++graphs (feeds, threading, trends) also leak in-memory association
++state between examples.
++
++### YJIT — slower in the RSpec context despite micro-benchmarks
++
++Repeated identical `Fabricate(:status)` calls in a runner were ~30%
++faster with `--yjit`, but enabling YJIT for actual RSpec runs
++(runtime `RubyVM::YJIT.enable` in either `spec_helper` or
++`rails_helper`, or the `--yjit` process flag) made
++`spec/models/account_spec.rb` (seed 1, 2 runs each) consistently
++~35–40% *slower* (2.9–3.4s vs 2.0–2.5s). Likely JIT invalidation from
++per-example RSpec mock redefinitions. Rejected; don't enable blindly.
++
++### Per-example housekeeping hooks — negligible
++
++Measured with micro-benchmarks in the test env (per call):
++`redis.keys` + `redis.del` ≈ 0.03ms, `Rails.cache.clear` ≈ 0,
++`Sidekiq::Worker.clear_all` ≈ 0 (two `Hash#clear` — rspec-sidekiq
++already runs it before each example), fake-mode `perform_async`
++≈ 0.011ms (unique-jobs middleware is not a factor in fake mode).
++`DatabaseCleaner.strategy = [:deletion]` is inert for
++transactional-fixture specs (no per-example mass deletes; it's only
++used via explicit `DatabaseCleaner.cleaning` in the streaming
++manager for system specs). None of these are worth touching.
++
++## Known remaining costs (input for later phases)
++
++Factory phase candidates (quantified, deliberately not done yet):
++
++- **BCrypt**: 0.73ms per hash at test cost 1. Every local
++  `Fabricate(:account/:user)` and every status with a fresh account
++  pays it via the user fabricator's `password '123456789'`. A
++  precomputed `encrypted_password` in the user fabricator (or a
++  setup stub with `and_wrap_original` fallback for non-default
++  passwords — `spec/models/user_spec.rb` uses custom passwords like
++  `abcd1234`/`foobar12345` for its auth examples) is the fix.
++  Estimated ~1–3% of suite time.
++- **Faker**: `Faker::Internet.user_name` costs 0.47ms per account
++  fabrication (email is only 0.10ms). The account fabricator already
++  appends a sequence number, so a sequence-only username would be
++  unique without Faker.
++- **Fabricator `after_create` extras**: user fabricator creates
++  2× `login_activity`; status fabricator creates a `bookmark` per
++  status. Each is a full extra record save in every fabrication.
++- Account fabrication already reuses a fixed test RSA key
++  (`spec/support/signing_keys_helpers.rb`) — no keygen cost. Keep it
++  that way.
++
++Structural notes:
++
++- Remaining heavyweight groups are legitimately heavy (media
++  processing incl. a ~2s mp3-cover-art example, trends refresh /
++  cleanup-policy graphs re-fabricated per example). The
++  `before(:all)` route to speed them up is unsafe (above).
++- SQL is only ~15% of fabrication wall time (21–33 queries per
++  status, ~1.7ms SQL of ~11–15ms total); the rest is Ruby
++  callbacks/validations/GC. Reducing query counts needs app/factory
++  work, not test-config work.
++
++## Phase 2: `spec/requests`
++
++### Baseline and result
++
++Original code (all changes stashed), seed `37915`: **131.0s** re-measured
++back-to-back (first capture, with phase-1 changes present — they are
++scoped to `:model` and do not affect requests — was 134.2s). 1877
++examples.
++
++Optimized, same seed, minutes later: **71.9s (−45%)**. Other seeds:
++69.7s (seed 1), 70.8s (seed 42), all passing; one loaded-machine outlier
++at 79.5s. Combined with phase 1: models 112.5s → ~38–41s and requests
++131s → ~72s, i.e. the two groups together went from ~244s to ~110–113s
++(**≈2.2×**).
++
++No factories, no app code, no assertion changes. All changes are
++setup/configuration-level: `spec/rails_helper.rb`, `:sidekiq_inline`
++tags, selective queue drains at the end of existing setup `before`
++blocks, one-time stub-route registration, and one dummy-request change
++in `cache_spec.rb`.
++
++### 1. Request specs run Sidekiq in fake mode by default
++
++The phase-1 hook now applies to `type: :request` as well. Enabling it
++naively produced 41 failures in 8 files (1877 examples, 134.2s → 75.9s
++with the logger swap below), which fell into two classes:
++
++**Examples asserting a job side-effect → `:sidekiq_inline` tag**
++(previous inline behaviour preserved for exactly these):
++
++- `spec/requests/api/v1/reports_spec.rb` — "creates a report" asserts
++  the admin notification email (`capture_emails`).
++- `spec/requests/api/v1/admin/account_actions_spec.rb` — the shared
++  example "a successful notification delivery" (asserts the email;
++  tagging the shared example covers its 5 instantiations).
++- `spec/requests/api/v1/statuses/favourites_spec.rb` — the two
++  "unfavourites … successfully" examples: the controller enqueues
++  `UnfavouriteWorker`, and the example asserts the favourite is gone.
++
++**Setup relying on a job's side-effect → selective drain.** These specs
++build data by calling services (`PostStatusService`, `FavouriteService`,
++`ReblogService`, `FollowService`) in a `before` block; the data the
++request reads (notifications, feed entries, conversations) is created
++by workers. Instead of tagging the group `:sidekiq_inline` for *all*
++jobs, the setup block now drains only the queues it needs at its end:
++
++- Notifications (`api/v1/notifications_spec.rb`,
++  `api/v2/notifications_spec.rb`, `api/v2/notifications/accounts_spec.rb`):
++  `[DistributionWorker, LocalNotificationWorker].each(&:drain)`.
++  DistributionWorker (FanOutOnWrite) produces mention notifications;
++  the other services enqueue LocalNotificationWorker directly. Nested
++  v2 contexts that create more notifications ("numerous notifications",
++  "stripped-down accounts") drain `LocalNotificationWorker` at the end
++  of their own setup blocks too.
++- Conversations (`api/v1/conversations_spec.rb`): same pair —
++  FanOutOnWrite creates the author's conversation, `NotifyService`
++  (via LocalNotificationWorker) creates the recipient's.
++- Home timeline (`api/v1/timelines/home_spec.rb`, "when the timeline
++  is available"): `[DistributionWorker, FeedInsertWorker]` — FanOut
++  enqueues FeedInsertWorker jobs that push statuses into home feeds.
++
++One exception: the v2 notifications "with limit param" context is
++tagged `:sidekiq_inline` because its pagination expectation encodes
++the inline creation order (mention notification created before the
++favourites). Draining whole queues creates the mention last, which
++shifts notification IDs and breaks the `max_id` arithmetic by one
++group. The neighbouring "with since_id param" example is unaffected.
++
++Attribution (seed 37915): naive fake → 75.9s (41 failures); fake +
++`:sidekiq_inline` tags for all failing groups → 87.8s; selective drains
++replacing most of those tags → ~85s (within noise of the tag-only run
++at suite level, but the affected groups themselves roughly halved,
++e.g. v2 notifications 5.2s → 3.7s, v1 4.2s → 2.5s).
++
++### 2. Silent logger extended to requests, including LogSubscribers
++
++The phase-1 around hook now covers `:model` and `:request`, and also
++lowers the *original* logger's level to `ERROR` during the example.
++The level part matters for requests: `ActiveSupport::LogSubscriber`s
++(cache, controller, …) captured the original BroadcastLogger at attach
++time, so swapping `ActiveRecord::Base.logger`/`Rails.logger` alone left
++them formatting and writing (an accumulated `log/test.log` had ~191k
++cache-event lines). After the change a full `api/v2` folder run leaves
++~42 log lines. Measured speed effect is small (~4% on the api/v1
++folder, within noise) — the win is mostly log volume, plus removing
++per-request controller/cache formatting. Opt out with
++`SILENCE_SPEC_LOGGER=0` (legacy `SILENCE_MODEL_SPEC_LOGGER=0` also
++honoured). No request spec asserts on `Rails.logger`
++(`execute_queries` is notification-based and unaffected, as in phase 1).
++
++### 3. Stub routes registered once instead of per-example draw/reload
++
++`signature_verification_spec.rb` (30 examples) and
++`api/v1/csp_spec.rb` used to replace the entire route set in a
++per-example `before` (`routes.draw`, ~18ms) and restore it in an
++`after` (`reload_routes!`, ~82ms) — ≈100ms per example, ≈3s of the
++signature file's 6.7s. `rails_helper.rb` now registers the four stub
++routes once via `Rails.application.routes.prepend` (plus one
++`reload_routes!` at load). Prepend blocks are re-evaluated on every
++routes reload *before* the real routes, the stub paths
++(`/activitypub/success`, `/api/v1/tests`, …) don't collide with real
++ones, and the real route set stays intact for interleaved examples —
++so this is safe under random ordering, unlike `before(:all)` hoisting.
++Each spec now only `stub_const`s its controller class per example.
++(The signature spec's re-added `instance_actor` route is gone: the
++real `/actor` route serves it, as before.) The signature group dropped
++out of the top-30 slowest groups entirely.
++
++### 4. `cache_spec.rb` dummy request no longer renders the home page
++
++The "when logged in" context issued a dummy `GET '/'` after `sign_in`
++so the session cookie would be set on the dummy response rather than
++on the endpoint response under test. Rendering `/` costs ~150ms of
++full HTML page per example (~45 examples). The dummy is now
++`GET '/auth/sign_in'`, which Devise redirects for signed-in users —
++it still loads the session (so the cookie is issued there) but renders
++nothing. Suite time dropped 77.6s → 70.6s (seed 37915) after this
++change alone.
++
++### Investigated and rejected (phase 2)
++
++- **RouteSet snapshot/restore and runtime `append`**: snapshotting
++  RouteSet/Journey ivars and restoring them after `draw` breaks on the
++  second cycle (`clear!` removes helper-module methods that the
++  snapshot doesn't restore; the journey `@ast`/simulator are mutated
++  in place). Appending routes at runtime via the private `eval_block`
++  doesn't rebuild the journey simulator, so the catch-all route wins.
++  `prepend`-at-boot (above) is the supported mechanism; don't revisit.
++- **Config-level `append_before` for draining**: configuration hooks
++  run *before* group `before` hooks (they are registered as globals
++  into each group), so a config-level drain sees empty queues. Drains
++  belong at the end of the setup `before` block itself — which also
++  keeps `RSpec/ScatteredSetup` happy; don't add second `before` hooks.
++- **`GC.disable` around examples**: no measurable gain on
++  `spec/requests/api/v2` (6.5–7.2s vs 6.7s without, i.e. noise), even
++  though GC is ~13% of stackprof samples. Per-example disabling mostly
++  shifts collections to the next example. Rejected.
++- **Hoisting `cache_spec.rb`'s shared graph** (alice, moderator user,
++  statuses, poll, token — re-fabricated for all 258 examples, still
++  ~16s): the phase-1 `before(:all)` hazards apply verbatim (unique
++  username collisions with interleaved groups under random order,
++  leaked committed rows). Not attempted.
++- **BCrypt** is 5.0% of CPU samples in a stackprof run of
++  `spec/requests/api/v1` (every fabricated user hashes a password).
++  Deliberately left for the factory phase — see phase-1 notes; do not
++  stub it in `rails_helper` in the meantime.
++
++### Remaining costs (pre-factory-phase)
++
++- `cache_spec.rb` (~16s/258) and ActivityPub replies/contexts
++  (~7s/45 and ~1.5s/7) are fabrication- and rendering-bound; the
++  factory phase should help all three.
++- Media specs pay real libvips processing per upload (legitimate).
++- Everything else is a long tail (~40ms average now); stackprof of
++  `api/v1` shows no remaining shared hotspot above ~1% self-time
++  besides GC (13%), PG (~3%) and BCrypt (5%, factory phase).
++
++## Phase 3: factories (`spec/models` + `spec/requests`)
++
++### Baseline and result
++
++Baseline is phase 1+2 code (no factory changes yet), seed `37915`,
++measured back-to-back in the same session: `spec/models` **38.95s**,
++`spec/requests` **69.9s** (1795 / 1877 examples, 0 failures).
++
++With the factory changes below, same seed: models **28.52s (−27%)**,
++requests **54.38s (−22%)**, all passing. Seed `1`: 27.74s / 52.8s, all
++passing. Combined: ~108.9s → ~82.9s (**≈−24%**). Against the original
++pre-phase-1 baselines (models ~112.5s, requests ~131s) the two groups
++together are now ~243s → ~83s (**≈2.9×**). Only three fabricator files
++changed; no app code, no spec/assertion changes.
++
++Micro-benchmarks (test-env runner, fake Sidekiq, query counts via
++`sql.active_record`; absolute ms vary between runs, query counts are
++deterministic):
++
++| Fabrication | Before | After |
++| --- | --- | --- |
++| `Fabricate(:status)` (fresh account) | 31 queries, ~23ms | 15 queries, ~7.8ms |
++| `Fabricate(:status, account: existing)` | 19 queries, ~9.1ms | 3 queries, ~1.6ms |
++| `Fabricate(:user)` | 14 queries, ~7.1ms | 12 queries, ~5–6.5ms |
++| `Fabricate(:account)` | 12 queries | 12 queries (BCrypt/Faker time only) |
++
++### 1. Status fabricator no longer auto-creates a bookmark
++
++`spec/fabricators/status_fabricator.rb`: removed the `after_create`
++hook that fabricated a `Bookmark` for every directly fabricated
++status. That bookmark belonged to a brand-new random account — i.e.
++each `Fabricate(:status)` also paid for a second account+user
++fabrication (BCrypt, keypair, account_stat, …) plus the bookmark save,
++which is why an existing-account status cost 19 queries instead of 3.
++Specs that need a bookmark already fabricate one explicitly
++(`Fabricate(:bookmark, account:, status:)` in cleanup-policy,
++export, bookmarks API and bulk-import specs); a search of `spec/`
++found no assertion depending on the auto-created bookmark for a
++different account. Note the hook only ever fired for direct
++`Fabricate(:status)` — statuses *built* as associations
++(e.g. inside `Fabricate(:bookmark)`, still 35 queries of legitimate
++graph) never ran fabricator `after_create` callbacks anyway.
++`Fabricate.build(:status)` is unchanged.
++
++### 2. User fabricator: no BCrypt for the default password, no login activities
++
++`spec/fabricators/user_fabricator.rb`:
++
++- `password` and `encrypted_password` are now transient attributes
++  handled in an `after_build` hook. The default password
++  (`'123456789'`, used by the vast majority of fabrications — every
++  local account builds a user) maps to a precomputed BCrypt hash
++  literal instead of hashing on every call (~0.73ms/call saved at
++  test cost, ~5% of CPU samples in phase 2's stackprof). A naive
++  `encrypted_password` fabricator attribute does **not** work:
++  Fabrication assigns static attributes before proc attributes via
++  `User.new(hash)`, so `password=` would still hash first and then
++  be overwritten (and a custom password would be clobbered). The
++  transient + `after_build` route avoids `password=` entirely for
++  the default case while setting `@password` directly (mirroring
++  Devise's `password=`), so `user.password`, `valid_password?`,
++  and Devise's password presence/length validations behave exactly
++  as before. Verified in a runner for every variant:
++  default and explicit `'123456789'` (`valid_password?` true,
++  wrong password false), custom passwords (`Fabricate(:user,
++  password: 'foobar12345')` etc. — real BCrypt fallback, valid
++  only for the custom password, `user.password` returns it),
++  `password: nil` + `external: true` (blank encrypted password),
++  explicit `encrypted_password: ''` (honoured, `@password` still
++  the default — matches the old assignment order),
++  `Fabricate.build(:user)` (valid model), derived fabricators
++  (`admin_user`), and users built via `Fabricate(:account)`.
++  Since Devise requires `bcrypt` lazily, the default path no
++  longer even loads BCrypt. `spec/controllers` (333 examples,
++  incl. sessions/challengable specs that log in with fabricated
++  custom passwords) passes as a sanity check outside the target
++  folders.
++- Removed the `after_create` hook that fabricated 2 `login_activity`
++  records per directly fabricated user (Faker IP/user-agent plus a
++  full save each). No spec asserts on fabricated login activities:
++  sessions/omniauth specs assert *relative* count changes from the
++  app's own login flow, and the login-activities UI spec fabricates
++  its activity explicitly. (As with bookmarks, the hook never fired
++  for users autosaved via an account fabrication.)
++- Email is now sequence-only (`fabricated_user#{i}@example.com`)
++  instead of `"#{i}#{Faker::Internet.email}"` (~0.10ms/call).
++
++### 3. Account fabricator: sequence-only usernames
++
++`spec/fabricators/account_fabricator.rb`: username is now
++`fabricated_user#{i}` instead of
++`"#{Faker::Internet.user_name(...)}#{i}"` (~0.05–0.47ms/call
++depending on run). Uniqueness still comes from the sequence; the
++`fabricated_user` prefix (rather than e.g. `user`) keeps collisions
++with hand-named accounts in specs (`username: 'alice'`, …)
++practically impossible. Usernames/emails from fabricators are now
++deterministic — no spec should rely on their randomness (none did;
++`grep Faker spec/models spec/requests` is empty). The fixed test
++RSA keypair behaviour is unchanged.
++
++### Investigated and left alone (phase 3)
++
++- Other Faker uses are low-volume or cheap: `Faker::Lorem.word` in
++  the tag fabricator (~0.01ms), Faker domains/emails in
++  domain-block/canonical-email/subscription fabricators (rare),
++  Lorem paragraphs in warning/rule/announcement fabricators (rare).
++  Rewriting them to sequences would save <0.1s suite-wide; not worth
++  the collision/format risk. Revisit only if a profile shows them.
++- `Fabricate(:bookmark)` itself (35 queries) is a legitimate
++  2-account + status graph when used explicitly — the win was
++  removing its *automatic* invocation from every status.
++- Account keypairs / `account_stat` / counters are model-callback
++  behaviour of the fabricated graph (signed-request specs need the
++  stored keypair); not fabricator waste.
++- EC keygen in the web-push/webauthn fabricators and the
++  custom-emoji image in `announcement_reaction` are real costs but
++  low-volume in `spec/models`/`spec/requests`; left unchanged.
++
++### Remaining costs (input for later phases)
++
++- Fabrication is now mostly the legitimate object graph (account +
++  user + keypair + stat per local account; media processing in
++  media specs). The remaining big groups are the same heavyweight,
++  legitimately-heavy ones noted in phase 1/2 (media, trends,
++  cleanup-policy graphs, `cache_spec.rb` rendering).
++- Per-example `Fabricate(:status)` with a *fresh* account still
++  costs 15 queries / ~8ms — that is the account graph, unavoidable
++  without sharing fixtures across examples (unsafe, see phase 1).
++
++## How to re-measure
++
++```shell
++bundle exec rspec spec/models --seed 37915 --format progress
++SILENCE_SPEC_LOGGER=0 bundle exec rspec spec/models --seed 37915 --format progress  # fake Sidekiq only
++bundle exec rspec spec/requests --seed 37915 --format progress
++git stash && bundle exec rspec spec/requests --seed 37915 --format progress && git stash pop # baseline
++git stash && bundle exec rspec spec/models --seed 37915 --format progress && git stash pop # baseline
++git stash push -- spec/fabricators && bundle exec rspec spec/models --seed 37915 --format progress && git stash pop # factory-phase A/B (phase 1+2 baseline)
++```
+diff --git a/spec/fabricators/account_fabricator.rb b/spec/fabricators/account_fabricator.rb
+index 6a5218c..ae53278 100644
+--- a/spec/fabricators/account_fabricator.rb
++++ b/spec/fabricators/account_fabricator.rb
+@@ -4,7 +4,7 @@ require_relative '../support/signing_keys_helpers'
+ 
+ Fabricator(:account) do
+   transient :suspended, :silenced, :legacy_keypair, :requested_deletion
+-  username              { sequence(:username) { |i| "#{Faker::Internet.user_name(separators: %w(_))}#{i}" } }
++  username              { sequence(:username) { |i| "fabricated_user#{i}" } }
+   last_webfingered_at   { Time.now.utc }
+   public_key            { |attrs| attrs[:legacy_keypair] ? SigningKeysHelpers::PUBLIC_RSA_TEST_KEY : '' }
+   private_key           { |attrs| attrs[:legacy_keypair] && attrs[:domain].nil? ? SigningKeysHelpers::PRIVATE_RSA_TEST_KEY : nil }
+diff --git a/spec/fabricators/status_fabricator.rb b/spec/fabricators/status_fabricator.rb
+index 2539d48..32a2cbf 100644
+--- a/spec/fabricators/status_fabricator.rb
++++ b/spec/fabricators/status_fabricator.rb
+@@ -7,8 +7,4 @@ Fabricator(:status) do
+   after_build do |status|
+     status.uri = Faker::Internet.device_token if !status.account.local? && status.uri.nil?
+   end
+-
+-  after_create do |status|
+-    Fabricate(:bookmark, status: status)
+-  end
+ end
+diff --git a/spec/fabricators/user_fabricator.rb b/spec/fabricators/user_fabricator.rb
+index c82a3c9..4940fd4 100644
+--- a/spec/fabricators/user_fabricator.rb
++++ b/spec/fabricators/user_fabricator.rb
+@@ -7,14 +7,34 @@ Fabricator(:user) do
+       attrs.fetch(:account_attributes, {}).merge(user: nil)
+     )
+   end
+-  email        { sequence(:email) { |i| "#{i}#{Faker::Internet.email}" } }
+-  password     '123456789'
++  email        { sequence(:email) { |i| "fabricated_user#{i}@example.com" } }
+   confirmed_at { Time.zone.now }
+   current_sign_in_at { Time.zone.now }
+   agreement true
+ 
+-  after_create do |user|
+-    2.times { Fabricate(:login_activity, user: user) }
++  # `password`/`encrypted_password` are transient so that the default
++  # password does not pay a BCrypt hash on every fabrication (every local
++  # account builds a user). The default password maps to a precomputed
++  # BCrypt hash of '123456789'; `@password` is set directly (mirroring
++  # Devise's `password=`) so `user.password` and password-length
++  # validation keep working. Non-default passwords fall back to the real
++  # `password=` (BCrypt), `password: nil` keeps a blank encrypted
++  # password, and an explicitly passed `encrypted_password` (including
++  # '') is honoured as-is.
++  transient password: '123456789', encrypted_password: nil
++
++  after_build do |user, attrs|
++    if !attrs[:encrypted_password].nil?
++      user.encrypted_password = attrs[:encrypted_password]
++      user.instance_variable_set(:@password, attrs[:password])
++    elsif attrs[:password] == '123456789'
++      user.encrypted_password = '$2a$04$y6kvLhH0bDTCz92Ze3oSG.a8WT0cGRbGtaAOfxCTJc.oF6f8kxNF6'
++      user.instance_variable_set(:@password, '123456789')
++    elsif attrs[:password].nil?
++      user.instance_variable_set(:@password, nil)
++    else
++      user.password = attrs[:password]
++    end
+   end
+ end
+ 
+diff --git a/spec/models/admin/account_action_spec.rb b/spec/models/admin/account_action_spec.rb
+index 5339084..6dafbb3 100644
+--- a/spec/models/admin/account_action_spec.rb
++++ b/spec/models/admin/account_action_spec.rb
+@@ -87,7 +87,7 @@ RSpec.describe Admin::AccountAction do
+       end
+     end
+ 
+-    it 'sends email to target account user' do
++    it 'sends email to target account user', :sidekiq_inline do
+       emails = capture_emails { subject }
+ 
+       expect(emails).to contain_exactly(
+diff --git a/spec/models/email_subscription_spec.rb b/spec/models/email_subscription_spec.rb
+index 3730b5c..148fa75 100644
+--- a/spec/models/email_subscription_spec.rb
++++ b/spec/models/email_subscription_spec.rb
+@@ -27,7 +27,7 @@ RSpec.describe EmailSubscription do
+   describe 'Callbacks' do
+     subject { Fabricate(:email_subscription) }
+ 
+-    it 'generates token and delivers confirmation email' do
++    it 'generates token and delivers confirmation email', :sidekiq_inline do
+       emails = capture_emails { subject }
+ 
+       expect(subject.confirmed_at).to be_nil
+diff --git a/spec/models/user_spec.rb b/spec/models/user_spec.rb
+index 3a1964b..1b7990c 100644
+--- a/spec/models/user_spec.rb
++++ b/spec/models/user_spec.rb
+@@ -501,7 +501,7 @@ RSpec.describe User do
+     context 'when user is new' do
+       let(:confirmed_at) { nil }
+ 
+-      it 'confirms user and delivers welcome email' do
++      it 'confirms user and delivers welcome email', :sidekiq_inline do
+         emails = capture_emails { subject }
+ 
+         expect(user.confirmed_at).to be_present
+diff --git a/spec/rails_helper.rb b/spec/rails_helper.rb
+index a91461b..fba49cd 100644
+--- a/spec/rails_helper.rb
++++ b/spec/rails_helper.rb
+@@ -28,6 +28,24 @@ WebMock.disable_net_connect!(
+ )
+ Sidekiq.default_configuration.logger = nil
+ 
++# Two request specs stub a controller (`ActivityPub::TestsController` in
++# signature_verification_spec.rb, `Api::V1::TestsController` in
++# api/v1/csp_spec.rb) and used to replace the whole route set with
++# `routes.draw` in a per-example `before` and restore it with
++# `reload_routes!` in an `after` (~100ms per example just for routes).
++# Instead, register those stub routes once here: `prepend` blocks are
++# re-evaluated on every routes reload (before the real routes), the stub
++# paths do not collide with real ones, and the real route set stays
++# intact for interleaved examples from other groups. The specs only
++# stub_const the controller classes per example.
++Rails.application.routes.prepend do
++  match :via => [:get, :post], '/activitypub/success' => 'activitypub/tests#success'
++  match :via => [:get, :post], '/activitypub/alternative-path' => 'activitypub/tests#alternative_success'
++  match :via => [:get, :post], '/activitypub/signature_required' => 'activitypub/tests#signature_required'
++  get '/api/v1/tests', to: 'api/v1/tests#index'
++end
++Rails.application.reload_routes!
++
+ DatabaseCleaner.strategy = [:deletion]
+ 
+ Devise::Test::ControllerHelpers.module_eval do
+@@ -105,14 +123,65 @@ RSpec.configure do |config|
+     self.use_transactional_tests = true
+   end
+ 
+-  config.before do
+-    Sidekiq.testing!(:inline)
++  config.before do |example|
++    # Model and request specs fabricate many records and call services
++    # whose callbacks enqueue background jobs (webhooks, mailers, feed
++    # distribution, search indexing, ...). Performing those jobs inline
++    # in every example dominated spec time, while most examples only
++    # assert the HTTP response / model state. Default model and request
++    # specs to fake Sidekiq (jobs are recorded, not performed); tag the
++    # examples/groups that assert job side-effects (mail delivery, async
++    # deletion, ...) with `:sidekiq_inline` to keep the previous inline
++    # behaviour. Specs whose *setup* relies on a job's side-effect (feed
++    # insertion, local notifications, conversations) instead drain just
++    # the relevant worker queues at the end of the setup `before` block
++    # (see e.g. spec/requests/api/v2/notifications_spec.rb).
++    if %i(model request).include?(example.metadata[:type]) && !example.metadata[:sidekiq_inline]
++      Sidekiq.testing!(:fake)
++    else
++      Sidekiq.testing!(:inline)
++    end
+   end
+ 
+   config.before :each, type: :cli do
+     stub_reset_connection_pools
+   end
+ 
++  # Writing every SQL statement (plus cache/controller/rendering log
++  # lines) to log/test.log (formatting + IO) costs a measurable share of
++  # fabrication- and request-heavy specs. For model and request examples:
++  # swap in a silent logger for ActiveRecord::Base/Rails.logger, and
++  # lower the original logger's level to ERROR so LogSubscribers that
++  # captured it at attach time (cache, controller, ...) also stay quiet.
++  # sql.active_record instrumentation is unaffected, so query-count
++  # matchers keep working. Everything is restored afterwards (and can
++  # be forced off with SILENCE_SPEC_LOGGER=0, or the legacy
++  # SILENCE_MODEL_SPEC_LOGGER=0).
++  unless ENV['SILENCE_SPEC_LOGGER'] == '0' || ENV['SILENCE_MODEL_SPEC_LOGGER'] == '0'
++    silent_logger = ActiveSupport::Logger.new(File::NULL)
++    silent_logger.level = Logger::ERROR
++
++    config.around do |example|
++      if %i(model request).include?(example.metadata[:type])
++        original_logger = ActiveRecord::Base.logger
++        original_rails_logger = Rails.logger
++        original_level = original_rails_logger.level
++        original_rails_logger.level = Logger::ERROR if original_rails_logger.respond_to?(:level=)
++        ActiveRecord::Base.logger = silent_logger
++        Rails.logger = silent_logger
++        begin
++          example.run
++        ensure
++          ActiveRecord::Base.logger = original_logger
++          Rails.logger = original_rails_logger
++          original_rails_logger.level = original_level if original_rails_logger.respond_to?(:level=)
++        end
++      else
++        example.run
++      end
++    end
++  end
++
+   config.before do |example|
+     allow(Resolv::DNS).to receive(:open).and_raise('Real DNS queries are disabled, stub Resolv::DNS as needed') unless example.metadata[:type] == :system
+   end
+diff --git a/spec/requests/api/v1/admin/account_actions_spec.rb b/spec/requests/api/v1/admin/account_actions_spec.rb
+index b67db3d..f378260 100644
+--- a/spec/requests/api/v1/admin/account_actions_spec.rb
++++ b/spec/requests/api/v1/admin/account_actions_spec.rb
+@@ -6,7 +6,7 @@ RSpec.describe 'Account actions' do
+   include_context 'with API authentication', user_fabricator: :admin_user, oauth_scopes: 'admin:write admin:write:accounts'
+ 
+   shared_examples 'a successful notification delivery' do
+-    it 'notifies the user about the action taken' do
++    it 'notifies the user about the action taken', :sidekiq_inline do
+       emails = capture_emails { subject }
+ 
+       expect(emails.size)
+diff --git a/spec/requests/api/v1/conversations_spec.rb b/spec/requests/api/v1/conversations_spec.rb
+index aed3645..d64e84c 100644
+--- a/spec/requests/api/v1/conversations_spec.rb
++++ b/spec/requests/api/v1/conversations_spec.rb
+@@ -14,6 +14,11 @@ RSpec.describe 'API V1 Conversations' do
+       user.account.follow!(other.account)
+       PostStatusService.new.call(other.account, text: 'Hey @alice', visibility: 'direct')
+       PostStatusService.new.call(user.account, text: 'Hey, nobody here', visibility: 'direct')
++
++      # Conversations are created by FanOutOnWriteService (author side) and
++      # by NotifyService (recipient side, for mentions); drain just those
++      # queues so they exist for the request. Other jobs stay fake.
++      [DistributionWorker, LocalNotificationWorker].each(&:drain)
+     end
+ 
+     it 'returns pagination headers', :aggregate_failures do
+diff --git a/spec/requests/api/v1/csp_spec.rb b/spec/requests/api/v1/csp_spec.rb
+index 5d61d7f..2574882 100644
+--- a/spec/requests/api/v1/csp_spec.rb
++++ b/spec/requests/api/v1/csp_spec.rb
+@@ -5,8 +5,6 @@ require 'rails_helper'
+ RSpec.describe 'API namespace minimal Content-Security-Policy' do
+   before { stub_tests_controller }
+ 
+-  after { Rails.application.reload_routes! }
+-
+   it 'returns the correct CSP headers' do
+     get '/api/v1/tests'
+ 
+@@ -17,11 +15,9 @@ RSpec.describe 'API namespace minimal Content-Security-Policy' do
+   private
+ 
+   def stub_tests_controller
++    # Route for this controller is registered once in rails_helper
++    # (see the `routes.prepend` there); only the class is stubbed here.
+     stub_const('Api::V1::TestsController', api_tests_controller)
+-
+-    Rails.application.routes.draw do
+-      get '/api/v1/tests', to: 'api/v1/tests#index'
+-    end
+   end
+ 
+   def api_tests_controller
+diff --git a/spec/requests/api/v1/notifications_spec.rb b/spec/requests/api/v1/notifications_spec.rb
+index 15183d2..34144d3 100644
+--- a/spec/requests/api/v1/notifications_spec.rb
++++ b/spec/requests/api/v1/notifications_spec.rb
+@@ -21,6 +21,10 @@ RSpec.describe 'Notifications' do
+       FavouriteService.new.call(Fabricate(:account), first_status)
+       FavouriteService.new.call(Fabricate(:account), first_status)
+       FollowService.new.call(Fabricate(:account), user.account)
++
++      # The services above only enqueue notification jobs; drain just those
++      # queues so the notifications exist for the request. Other jobs stay fake.
++      [DistributionWorker, LocalNotificationWorker].each(&:drain)
+     end
+ 
+     it_behaves_like 'forbidden for wrong scope', 'write write:notifications'
+@@ -111,6 +115,10 @@ RSpec.describe 'Notifications' do
+       FavouriteService.new.call(bob.account, first_status)
+       FavouriteService.new.call(tom.account, first_status)
+       FollowService.new.call(bob.account, user.account)
++
++      # The services above only enqueue notification jobs; drain just those
++      # queues so the notifications exist for the request. Other jobs stay fake.
++      [DistributionWorker, LocalNotificationWorker].each(&:drain)
+     end
+ 
+     it_behaves_like 'forbidden for wrong scope', 'write write:notifications'
+diff --git a/spec/requests/api/v1/reports_spec.rb b/spec/requests/api/v1/reports_spec.rb
+index 52cd581..aa3e19e 100644
+--- a/spec/requests/api/v1/reports_spec.rb
++++ b/spec/requests/api/v1/reports_spec.rb
+@@ -32,7 +32,7 @@ RSpec.describe 'Reports' do
+ 
+     it_behaves_like 'forbidden for wrong scope', 'read read:reports'
+ 
+-    it 'creates a report', :aggregate_failures do
++    it 'creates a report', :aggregate_failures, :sidekiq_inline do
+       emails = capture_emails { subject }
+ 
+       expect(response).to have_http_status(200)
+diff --git a/spec/requests/api/v1/statuses/favourites_spec.rb b/spec/requests/api/v1/statuses/favourites_spec.rb
+index 0e58f3e..22409ce 100644
+--- a/spec/requests/api/v1/statuses/favourites_spec.rb
++++ b/spec/requests/api/v1/statuses/favourites_spec.rb
+@@ -88,7 +88,7 @@ RSpec.describe 'Favourites' do
+         FavouriteService.new.call(user.account, status)
+       end
+ 
+-      it 'unfavourites the status successfully and includes updated json', :aggregate_failures do
++      it 'unfavourites the status successfully and includes updated json', :aggregate_failures, :sidekiq_inline do
+         subject
+ 
+         expect(response).to have_http_status(200)
+@@ -109,7 +109,7 @@ RSpec.describe 'Favourites' do
+         status.account.block!(user.account)
+       end
+ 
+-      it 'unfavourites the status successfully and includes updated json', :aggregate_failures do
++      it 'unfavourites the status successfully and includes updated json', :aggregate_failures, :sidekiq_inline do
+         subject
+ 
+         expect(response).to have_http_status(200)
+diff --git a/spec/requests/api/v1/timelines/home_spec.rb b/spec/requests/api/v1/timelines/home_spec.rb
+index 6ff0a51..f7d3489 100644
+--- a/spec/requests/api/v1/timelines/home_spec.rb
++++ b/spec/requests/api/v1/timelines/home_spec.rb
+@@ -34,6 +34,11 @@ RSpec.describe 'Home' do
+         quoting = PostStatusService.new.call(bob, text: 'Self-quote from bob.')
+         Quote.create!(status: quoting, quoted_status: quoted, state: :accepted)
+         PostStatusService.new.call(ana, text: 'New toot from ana.')
++
++        # Home feed entries are pushed by FanOutOnWriteService via
++        # FeedInsertWorker; drain just those queues so the timeline exists
++        # for the request. Other jobs stay fake.
++        [DistributionWorker, FeedInsertWorker].each(&:drain)
+       end
+ 
+       it 'returns http success and statuses of followed users' do
+diff --git a/spec/requests/api/v2/notifications/accounts_spec.rb b/spec/requests/api/v2/notifications/accounts_spec.rb
+index ddc9c5d..1989cf2 100644
+--- a/spec/requests/api/v2/notifications/accounts_spec.rb
++++ b/spec/requests/api/v2/notifications/accounts_spec.rb
+@@ -22,6 +22,10 @@ RSpec.describe 'Accounts in grouped notifications' do
+       ReblogService.new.call(Fabricate(:account), first_status)
+       FollowService.new.call(Fabricate(:account), user.account)
+       FavouriteService.new.call(Fabricate(:account), first_status)
++
++      # The services above only enqueue notification jobs; drain just those
++      # queues so the notifications exist for the request. Other jobs stay fake.
++      [DistributionWorker, LocalNotificationWorker].each(&:drain)
+     end
+ 
+     it_behaves_like 'forbidden for wrong scope', 'write write:notifications'
+diff --git a/spec/requests/api/v2/notifications_spec.rb b/spec/requests/api/v2/notifications_spec.rb
+index 23e617f..b16d4f6 100644
+--- a/spec/requests/api/v2/notifications_spec.rb
++++ b/spec/requests/api/v2/notifications_spec.rb
+@@ -21,6 +21,10 @@ RSpec.describe 'Notifications' do
+       FavouriteService.new.call(Fabricate(:account), first_status)
+       FavouriteService.new.call(Fabricate(:account), first_status)
+       FollowService.new.call(Fabricate(:account), user.account)
++
++      # The services above only enqueue notification jobs; drain just those
++      # queues so the notifications exist for the request. Other jobs stay fake.
++      [DistributionWorker, LocalNotificationWorker].each(&:drain)
+     end
+ 
+     it_behaves_like 'forbidden for wrong scope', 'write write:notifications'
+@@ -123,6 +127,10 @@ RSpec.describe 'Notifications' do
+       FavouriteService.new.call(bob.account, first_status)
+       FavouriteService.new.call(tom.account, first_status)
+       FollowService.new.call(bob.account, user.account)
++
++      # The services above only enqueue notification jobs; drain just those
++      # queues so the notifications exist for the request. Other jobs stay fake.
++      [DistributionWorker, LocalNotificationWorker].each(&:drain)
+     end
+ 
+     it_behaves_like 'forbidden for wrong scope', 'write write:notifications'
+@@ -146,6 +154,7 @@ RSpec.describe 'Notifications' do
+       before do
+         user.account.notifications.destroy_all
+         5.times.each { FavouriteService.new.call(Fabricate(:account), user.account.statuses.first) }
++        LocalNotificationWorker.drain
+       end
+ 
+       context 'with no options' do
+@@ -262,7 +271,10 @@ RSpec.describe 'Notifications' do
+       end
+     end
+ 
+-    context 'with limit param' do
++    # Inline here because the pagination expectation below assumes the
++    # notifications were created in service-call order (mention before
++    # favourites), which selective draining does not preserve.
++    context 'with limit param', :sidekiq_inline do
+       let(:params) { { limit: 3 } }
+       let(:notifications) { user.account.notifications.reorder(id: :desc) }
+ 
+@@ -313,6 +325,7 @@ RSpec.describe 'Notifications' do
+ 
+       before do
+         FavouriteService.new.call(recent_account, user.account.statuses.first)
++        LocalNotificationWorker.drain
+       end
+ 
+       it 'returns an account in "partial_accounts", with the expected keys', :aggregate_failures do
+diff --git a/spec/requests/cache_spec.rb b/spec/requests/cache_spec.rb
+index 8fa5a03..3dc26e8 100644
+--- a/spec/requests/cache_spec.rb
++++ b/spec/requests/cache_spec.rb
+@@ -284,7 +284,11 @@ RSpec.describe 'Caching behavior' do
+       #
+       # A less resource-intensive way to deal with that would be to generate the
+       # session cookie manually, but this seems pretty involved.
+-      get '/'
++      #
++      # Any session-loading request will do as the dummy; use the sign-in
++      # page, which just redirects signed-in users, instead of rendering
++      # the full home page for every example in this context.
++      get '/auth/sign_in'
+     end
+ 
+     TestEndpoints::ALWAYS_CACHED.each do |endpoint|
+diff --git a/spec/requests/signature_verification_spec.rb b/spec/requests/signature_verification_spec.rb
+index 9556911..8672cd6 100644
+--- a/spec/requests/signature_verification_spec.rb
++++ b/spec/requests/signature_verification_spec.rb
+@@ -10,8 +10,6 @@ RSpec.describe 'signature verification concern' do
+     travel_to '2023-12-20T10:00:00Z'
+   end
+ 
+-  after { Rails.application.reload_routes! }
+-
+   # Include the private key so the tests can be easily adjusted and reviewed
+   let(:actor_keypair) do
+     OpenSSL::PKey.read(<<~PEM_TEXT)
+@@ -766,16 +764,9 @@ RSpec.describe 'signature verification concern' do
+   private
+ 
+   def stub_tests_controller
++    # Routes for this controller are registered once in rails_helper
++    # (see the `routes.prepend` there); only the class is stubbed here.
+     stub_const('ActivityPub::TestsController', activitypub_tests_controller)
+-
+-    Rails.application.routes.draw do
+-      # NOTE: RouteSet#draw removes all routes, so we need to re-insert one
+-      resource :instance_actor, path: 'actor', only: [:show]
+-
+-      match :via => [:get, :post], '/activitypub/success' => 'activitypub/tests#success'
+-      match :via => [:get, :post], '/activitypub/alternative-path' => 'activitypub/tests#alternative_success'
+-      match :via => [:get, :post], '/activitypub/signature_required' => 'activitypub/tests#signature_required'
+-    end
+   end
+ 
+   def stub_key_requests

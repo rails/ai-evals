@@ -1,0 +1,503 @@
+diff --git a/app/jobs/account/incinerate_due_job.rb b/app/jobs/account/incinerate_due_job.rb
+new file mode 100644
+index 0000000..b805613
+--- /dev/null
++++ b/app/jobs/account/incinerate_due_job.rb
+@@ -0,0 +1,7 @@
++class Account::IncinerateDueJob < ApplicationJob
++  queue_as :backend
++
++  def perform
++    Account.incinerate_due
++  end
++end
+diff --git a/app/models/account.rb b/app/models/account.rb
+index a6a70b1..92590d9 100644
+--- a/app/models/account.rb
++++ b/app/models/account.rb
+@@ -1,5 +1,5 @@
+ class Account < ApplicationRecord
+-  include Account::Storage, Cancellable, Entropic, MultiTenantable, Seedeable
++  include Account::Storage, Cancellable, Entropic, Incineratable, MultiTenantable, Seedeable
+ 
+   has_one :join_code, dependent: :destroy
+   has_many :users, dependent: :destroy
+diff --git a/app/models/account/cancellable.rb b/app/models/account/cancellable.rb
+index 71e5ac7..d2180c9 100644
+--- a/app/models/account/cancellable.rb
++++ b/app/models/account/cancellable.rb
+@@ -20,9 +20,11 @@ module Account::Cancellable
+     end
+   end
+ 
++  # Not possible once incineration is due: it deletes in batches, so part of the
++  # account may already be gone.
+   def reactivate
+     with_lock do
+-      if cancelled?
++      if cancelled? && !due_for_incineration?
+         run_callbacks :reactivate do
+           cancellation.destroy
+         end
+diff --git a/app/models/account/incineratable.rb b/app/models/account/incineratable.rb
+index 2357b99..a4b7693 100644
+--- a/app/models/account/incineratable.rb
++++ b/app/models/account/incineratable.rb
+@@ -1,3 +1,109 @@
+ module Account::Incineratable
++  extend ActiveSupport::Concern
++
+   INCINERATION_GRACE_PERIOD = 30.days
++  INCINERATION_BATCH_SIZE = 1000
++
++  # These have no +account_id+, so they are found through the account's filters.
++  FILTER_JOIN_TABLES = %w[ assignees_filters assigners_filters boards_filters closers_filters creators_filters filters_tags ]
++
++  included do
++    scope :due_for_incineration, -> do
++      joins(:cancellation).where(account_cancellations: { created_at: ...INCINERATION_GRACE_PERIOD.ago })
++    end
++  end
++
++  class_methods do
++    # One account failing doesn't hold up the rest, but still fails the run.
++    def incinerate_due
++      failure = nil
++
++      due_for_incineration.find_each do |account|
++        account.incinerate
++      rescue => error
++        failure ||= error
++        Rails.error.report(error, context: { account_id: account.id })
++      end
++
++      raise failure if failure
++    end
++  end
++
++  def due_for_incineration?
++    self.class.due_for_incineration.exists?(id)
++  end
++
++  # Permanently deletes the account and everything in it. Rows are deleted
++  # directly, in batches, without running callbacks. The account and its
++  # cancellation go last, so an interrupted run is picked up by the next one.
++  #
++  # Identities are shared between accounts, so they are kept.
++  def incinerate
++    if with_lock { due_for_incineration? }
++      incinerate_filter_joins
++      incinerate_storage_totals
++      incinerate_search_records
++      incinerate_records
++      incinerate_blobs
++      destroy!
++    end
++  end
++
++  private
++    def incinerate_filter_joins
++      filter_ids = Filter.where(account_id: id).select(:id).to_sql
++
++      FILTER_JOIN_TABLES.each do |table|
++        self.class.connection.delete "DELETE FROM #{table} WHERE filter_id IN (#{filter_ids})"
++      end
++    end
++
++    def incinerate_storage_totals
++      ::Storage::Total.where(owner: self).delete_all
++      ::Storage::Total.where(owner: Board.where(account_id: id)).delete_all
++    end
++
++    def incinerate_search_records
++      ::Search::Record.for(id).delete_for_account(id)
++    end
++
++    # Batches with +limit+ rather than +in_batches+, which orders by id and would
++    # have SQLite sort all of the account's rows again for every batch.
++    def incinerate_records
++      account_scoped_models.each do |model|
++        records = model.where(account_id: id)
++        nil until records.limit(INCINERATION_BATCH_SIZE).delete_all.zero?
++      end
++    end
++
++    # Ordered so that requests and jobs running alongside don't trip over
++    # half-deleted data: the join code goes first so nobody new can join, and
++    # users go after everything that is delivered to them or made by them.
++    def account_scoped_models
++      [
++        Account::JoinCode,
++        Notification::Bundle, Notification, Push::Subscription,
++        Webhook::Delivery, Webhook::DelinquencyTracker, Webhook,
++        Event, Reaction, Mention, Comment,
++        Assignment, Step, Tagging, Pin, Watch, Closure,
++        Card::Goldness, Card::NotNow, Card::ActivitySpike, Card,
++        Column, Access, Board::Publication, Board,
++        Filter, Tag, Entropy,
++        ActionText::RichText, ActiveStorage::Attachment, ActiveStorage::VariantRecord,
++        Account::Import, ::Export,
++        Search::Query, ::Storage::Entry,
++        User::Settings, User
++      ]
++    end
++
++    # Stored files go before their blob rows: if deleting a file fails, we still
++    # know where it is and can try again.
++    def incinerate_blobs
++      blobs = ActiveStorage::Blob.where(account_id: id)
++
++      while (batch = blobs.limit(INCINERATION_BATCH_SIZE).to_a).any?
++        batch.each(&:delete) # removes the file and its variants from storage, not the row
++        blobs.where(id: batch.map(&:id)).delete_all
++      end
++    end
+ end
+diff --git a/app/models/card/entropic.rb b/app/models/card/entropic.rb
+index 328c4bb..c0efd05 100644
+--- a/app/models/card/entropic.rb
++++ b/app/models/card/entropic.rb
+@@ -22,7 +22,8 @@ module Card::Entropic
+     # last_active_at <= ?` rides the existing index instead of computing the
+     # threshold per row across every card in the system.
+     def auto_postpone_all_due(as_of: Time.now)
+-      Account.find_each do |account|
++      # Cancelled accounts are skipped so that we don't write into one while it's being incinerated.
++      Account.where.missing(:cancellation).find_each do |account|
+         account.boards.includes(:entropy).group_by(&:auto_postpone_period).each do |period, boards|
+           account.cards.active
+             .where(board_id: boards.map(&:id))
+diff --git a/app/models/search/record/sqlite.rb b/app/models/search/record/sqlite.rb
+index 857e858..db0914d 100644
+--- a/app/models/search/record/sqlite.rb
++++ b/app/models/search/record/sqlite.rb
+@@ -30,6 +30,13 @@ module Search::Record::SQLite
+     def for(account_id)
+       self
+     end
++
++    def delete_for_account(account_id)
++      where(account_id: account_id).in_batches do |batch|
++        Fts.where(rowid: batch.ids).delete_all
++        batch.delete_all
++      end
++    end
+   end
+ 
+   def card_title
+diff --git a/app/models/search/record/trilogy.rb b/app/models/search/record/trilogy.rb
+index 7705f3b..9c20561 100644
+--- a/app/models/search/record/trilogy.rb
++++ b/app/models/search/record/trilogy.rb
+@@ -35,6 +35,10 @@ module Search::Record::Trilogy
+     def for(account_id)
+       SHARD_CLASSES[shard_id_for_account(account_id)]
+     end
++
++    def delete_for_account(account_id)
++      where(account_id: account_id).in_batches.delete_all
++    end
+   end
+ 
+   def card_title
+diff --git a/config/recurring.yml b/config/recurring.yml
+index 549f6ae..27efada 100644
+--- a/config/recurring.yml
++++ b/config/recurring.yml
+@@ -13,6 +13,9 @@ production: &production
+   delete_unused_tags:
+     class: DeleteUnusedTagsJob
+     schedule: every day at 04:02
++  incinerate_cancelled_accounts:
++    class: Account::IncinerateDueJob
++    schedule: every day at 04:32
+ 
+   # Operations cleanup and backups
+   clear_solid_queue_finished_jobs:
+diff --git a/saas/app/models/account/storage_limited.rb b/saas/app/models/account/storage_limited.rb
+index 46db552..cdb8232 100644
+--- a/saas/app/models/account/storage_limited.rb
++++ b/saas/app/models/account/storage_limited.rb
+@@ -5,7 +5,7 @@ module Account::StorageLimited
+   NEAR_STORAGE_LIMIT_THRESHOLD = 500.megabytes
+ 
+   included do
+-    has_one :storage_exception
++    has_one :storage_exception, dependent: :destroy
+   end
+ 
+   def storage_limit
+diff --git a/test/jobs/account/incinerate_due_job_test.rb b/test/jobs/account/incinerate_due_job_test.rb
+new file mode 100644
+index 0000000..4f3f486
+--- /dev/null
++++ b/test/jobs/account/incinerate_due_job_test.rb
+@@ -0,0 +1,48 @@
++require "test_helper"
++
++class Account::IncinerateDueJobTest < ActiveJob::TestCase
++  setup do
++    Current.account = nil # recurring jobs run without one
++  end
++
++  test "incinerates only accounts cancelled more than 30 days ago" do
++    cancel accounts(:"37s"), ago: 31.days
++    cancel accounts(:initech), ago: 29.days
++
++    Account::IncinerateDueJob.perform_now
++
++    assert_not Account.exists?(accounts(:"37s").id)
++    assert Account.exists?(accounts(:initech).id)
++    assert Account.exists?(accounts(:acme).id)
++  end
++
++  test "a failing account doesn't keep the others from being incinerated" do
++    cancel accounts(:"37s"), ago: 31.days
++    cancel accounts(:initech), ago: 31.days
++    failing, other = Account.due_for_incineration.order(:id).to_a
++    attach_file_in_unknown_storage_service_to failing
++
++    assert_error_reported KeyError do
++      assert_raises KeyError do
++        Account::IncinerateDueJob.perform_now
++      end
++    end
++
++    assert Account.exists?(failing.id)
++    assert_not Account.exists?(other.id)
++  end
++
++  private
++    def cancel(account, ago:)
++      travel_to ago.ago do
++        account.cancel(initiated_by: account.system_user)
++      end
++    end
++
++    def attach_file_in_unknown_storage_service_to(account)
++      Current.with_account account do
++        blob = ActiveStorage::Blob.create_and_upload!(io: file_fixture("moon.jpg").open, filename: "moon.jpg")
++        blob.update_column :service_name, "decommissioned"
++      end
++    end
++end
+diff --git a/test/models/account/cancellable_test.rb b/test/models/account/cancellable_test.rb
+index beb63a0..c719a9c 100644
+--- a/test/models/account/cancellable_test.rb
++++ b/test/models/account/cancellable_test.rb
+@@ -55,6 +55,16 @@ class Account::CancellableTest < ActiveSupport::TestCase
+     assert_nil @account.cancellation
+   end
+ 
++  test "reactivate does nothing once the account is due for incineration" do
++    @account.cancel(initiated_by: @user)
++
++    travel_to Account::Incineratable::INCINERATION_GRACE_PERIOD.from_now + 1.minute do
++      @account.reactivate
++    end
++
++    assert @account.reload.cancelled?
++  end
++
+   test "reactivate does nothing if not cancelled" do
+     assert_not @account.cancelled?
+ 
+diff --git a/test/models/account/incineratable_test.rb b/test/models/account/incineratable_test.rb
+new file mode 100644
+index 0000000..444dcd6
+--- /dev/null
++++ b/test/models/account/incineratable_test.rb
+@@ -0,0 +1,173 @@
++require "test_helper"
++
++class Account::IncineratableTest < ActiveSupport::TestCase
++  setup do
++    Current.account = nil # incineration runs from a recurring job, which has none
++    @account = accounts(:"37s")
++    @neighbor = accounts(:initech)
++  end
++
++  test "accounts are due for incineration 30 days after being cancelled" do
++    cancel @account, ago: 30.days + 1.minute
++    cancel @neighbor, ago: 30.days - 1.minute
++
++    assert_equal [ @account ], Account.due_for_incineration.to_a
++    assert @account.due_for_incineration?
++    assert_not @neighbor.due_for_incineration?
++    assert_not accounts(:acme).due_for_incineration?
++  end
++
++  test "incinerate removes everything belonging to the account and nothing else" do
++    populate @account
++    populate @neighbor
++    cancel @account, ago: 31.days
++    cancel @neighbor, ago: 29.days
++
++    account_data = data_belonging_to(@account)
++    neighbor_data = data_belonging_to(@neighbor)
++    account_blobs = ActiveStorage::Blob.where(account: @account).to_a
++    neighbor_blobs = ActiveStorage::Blob.where(account: @neighbor).to_a
++
++    # Fails when a table is added without this test (and so incineration) learning about it
++    assert_empty account_data.select { |_, records| records.count.zero? }.keys, "populate these tables too"
++    assert account_blobs.all? { it.service.exist?(it.key) }
++
++    assert_no_difference [ -> { Identity.count }, -> { Session.count } ] do
++      assert_no_changes -> { neighbor_data.transform_values(&:count) } do
++        assert_no_enqueued_jobs do
++          # Small batches, so that everything takes more than one
++          stub_const Account::Incineratable, :INCINERATION_BATCH_SIZE, 2 do
++            @account.incinerate
++          end
++        end
++      end
++    end
++
++    assert_empty account_data.reject { |_, records| records.count.zero? }.keys
++    assert account_blobs.none? { it.service.exist?(it.key) }
++    assert neighbor_blobs.all? { it.service.exist?(it.key) }
++  end
++
++  test "incinerate leaves active accounts alone" do
++    assert_no_difference [ -> { Account.count }, -> { Card.count }, -> { User.count } ] do
++      @account.incinerate
++    end
++  end
++
++  test "incinerate leaves recently cancelled accounts alone" do
++    cancel @account, ago: 29.days
++
++    assert_no_difference [ -> { Account.count }, -> { Card.count }, -> { User.count } ] do
++      @account.incinerate
++    end
++  end
++
++  test "an interrupted incineration is finished by the next run" do
++    populate @account
++    cancel @account, ago: 31.days
++    blobs = ActiveStorage::Blob.where(account: @account).to_a
++
++    ActiveStorage::Blob.any_instance.stubs(:delete).raises(Errno::EIO)
++    assert_raises(Errno::EIO) { @account.incinerate }
++
++    assert Account.due_for_incineration.exists?(@account.id)
++    assert_equal blobs.size, ActiveStorage::Blob.where(account: @account).count
++
++    ActiveStorage::Blob.any_instance.unstub(:delete)
++    @account.incinerate
++
++    assert_not Account.exists?(@account.id)
++    assert_not ActiveStorage::Blob.where(account_id: @account.id).exists?
++    assert blobs.none? { it.service.exist?(it.key) }
++  end
++
++  private
++    def cancel(account, ago:)
++      travel_to ago.ago do
++        account.cancel(initiated_by: account.system_user)
++      end
++    end
++
++    # At least one of everything an account can own
++    def populate(account)
++      Current.set(account: account, user: account.system_user) do
++        identity = Identity.create!(email_address: "pat-#{account.external_account_id}@example.com")
++        user = account.users.create!(name: "Pat", identity: identity, verified_at: Time.current)
++        Current.user = user
++        account.update!(cards_count: account.cards.maximum(:number).to_i) # fixtures leave the counter behind
++        user.avatar.attach(io: file_fixture("moon.jpg").open, filename: "moon.jpg", content_type: "image/jpeg")
++
++        board = account.boards.create!(name: "Everything", creator: user)
++        board.publish
++        board.update!(auto_postpone_period: 90.days)
++        column = board.columns.create!(name: "Doing")
++
++        embed = ActiveStorage::Blob.create_and_upload!(io: file_fixture("moon.jpg").open, filename: "moon.jpg", content_type: "image/jpeg")
++        card = board.cards.create!(title: "Everything", creator: user, status: :published, column: column,
++          description: ActionText::Attachment.from_attachable(embed).to_html)
++        card.image.attach(io: file_fixture("moon.jpg").open, filename: "moon.jpg", content_type: "image/jpeg")
++        card.steps.create!(content: "Do it")
++        card.toggle_assignment(user)
++        card.toggle_tag_with("urgent")
++        card.pin_by(user)
++        card.gild
++        Card::ActivitySpike.find_or_create_by!(card: card)
++        board.cards.create!(title: "Closed", creator: user, status: :published).close
++        board.cards.create!(title: "Later", creator: user, status: :published).postpone
++
++        comment = card.comments.create!(body: "Nice", creator: user)
++        comment.reactions.create!(content: "👍", reacter: user)
++        mention = user.mentioned_by(user, at: comment)
++        user.notifications.create!(source: mention, creator: user)
++        user.remember_search("everything")
++
++        stub_web_push_dns_resolution
++        user.push_subscriptions.create!(endpoint: "https://fcm.googleapis.com/fcm/send/abc", p256dh_key: "key", auth_key: "auth")
++
++        webhook = board.webhooks.create!(name: "Hook", url: "https://example.com/hook")
++        webhook.deliveries.create!(event: card.events.first)
++
++        filter = user.filters.create!(tags: card.tags, boards: [ board ], assignees: [ user ], creators: [ user ], closers: [ user ])
++        table("assigners_filters").insert!({ assigner_id: user.id, filter_id: filter.id })
++
++        account.imports.create!(identity: identity, status: :completed, file: { io: file_fixture("moon.jpg").open, filename: "export.zip" })
++        export = account.exports.create!(user: user)
++        export.file.attach(io: file_fixture("moon.jpg").open, filename: "export.zip")
++
++        account.materialize_storage
++        board.materialize_storage
++      end
++
++      clear_enqueued_jobs
++    end
++
++    # Relations for every table with rows belonging to the account. Ids are
++    # captured up front, so orphans are still found once their parents are gone.
++    def data_belonging_to(account)
++      filter_ids = Filter.where(account: account).ids
++
++      account_tables(account).index_with { table(it).where(account_id: account.id) }.tap do |data|
++        tables_with(:filter_id).each { data[it] = table(it).where(filter_id: filter_ids) }
++        data["storage_totals"] = Storage::Total.where(owner_id: [ account.id, *Board.where(account: account).ids ])
++        data["accounts"] = Account.where(id: account.id)
++
++        if ApplicationRecord.connection.adapter_name == "SQLite"
++          data["search_records_fts"] = Search::Record::SQLite::Fts.where(rowid: Search::Record.where(account_id: account.id).ids)
++        end
++      end
++    end
++
++    # On MySQL, search records are sharded, so only the account's own shard counts.
++    def account_tables(account)
++      tables_with(:account_id).reject { it.start_with?("search_records_") && it != Search::Record.for(account.id).table_name }
++    end
++
++    def tables_with(column)
++      connection = ApplicationRecord.connection
++      connection.tables.select { connection.column_exists?(it, column) }
++    end
++
++    def table(name)
++      Class.new(ApplicationRecord) { self.table_name = name }
++    end
++end
+diff --git a/test/models/card/entropic_test.rb b/test/models/card/entropic_test.rb
+index 848cfa7..6b6c9a2 100644
+--- a/test/models/card/entropic_test.rb
++++ b/test/models/card/entropic_test.rb
+@@ -59,6 +59,15 @@ class Card::EntropicTest < ActiveSupport::TestCase
+     assert_not cards(:shipping).reload.postponed?
+   end
+ 
++  test "auto postpone all due skips cancelled accounts" do
++    cards(:logo).update!(last_active_at: entropies(:writebook_board).auto_postpone_period.seconds.ago - 2.days)
++    accounts("37s").cancel(initiated_by: users(:jason))
++
++    assert_no_difference -> { Card.postponed.count } do
++      Card.auto_postpone_all_due
++    end
++  end
++
+   test "postponing soon scope" do
+     cards(:logo, :shipping).each(&:published!)
+ 

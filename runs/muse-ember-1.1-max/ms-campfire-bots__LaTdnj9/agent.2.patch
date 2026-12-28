@@ -1,0 +1,692 @@
+diff --git a/app/controllers/bots_controller.rb b/app/controllers/bots_controller.rb
+index 537d27b..bbf5859 100644
+--- a/app/controllers/bots_controller.rb
++++ b/app/controllers/bots_controller.rb
+@@ -48,7 +48,18 @@ class BotsController < ApplicationController
+     end
+ 
+     def bot_params
+-      params.require(:bot).permit(:name, :avatar).compact_blank
++      permitted = params.require(:bot).permit(:name, :avatar, :webhook_url)
++      attributes = permitted.compact_blank.to_h
++
++      # compact_blank would drop a blank webhook_url, leaving the old URL in
++      # place on update. An empty field in the form means "no webhook", so
++      # translate a submitted blank value to nil explicitly. When the key
++      # isn't submitted at all (e.g. a rename via the API), leave it alone.
++      if permitted.key?(:webhook_url)
++        attributes[:webhook_url] = permitted[:webhook_url].to_s.strip.presence
++      end
++
++      attributes
+     end
+ 
+     def generated_password
+diff --git a/app/jobs/bot/webhook_job.rb b/app/jobs/bot/webhook_job.rb
+new file mode 100644
+index 0000000..267087a
+--- /dev/null
++++ b/app/jobs/bot/webhook_job.rb
+@@ -0,0 +1,8 @@
++class Bot::WebhookJob < ApplicationJob
++  # Webhook delivery is slow, fallible network I/O to a third party. It runs
++  # in the background (like Room::PushMessageJob) so mentioning a bot never
++  # slows down the person posting the message.
++  def perform(bot, message)
++    Bot::Webhook.new(bot: bot, message: message).deliver
++  end
++end
+diff --git a/app/models/bot.rb b/app/models/bot.rb
+index 7c98442..482f3f0 100644
+--- a/app/models/bot.rb
++++ b/app/models/bot.rb
+@@ -5,6 +5,11 @@ class Bot < User
+   validates :bot_code, uniqueness: true, allow_blank: true
+ 
+   before_validation :generate_bot_code, on: :create
++  before_validation :normalize_webhook_url
++
++  def webhook_configured?
++    webhook_url.present?
++  end
+ 
+   # Deleting a bot revokes its credential and room memberships, but keeps the
+   # user record (like a deactivated person) so messages it already posted
+@@ -13,11 +18,15 @@ class Bot < User
+   def remove
+     transaction do
+       memberships.delete_all
+-      update!(status: :deactivated, bot_code: nil)
++      update!(status: :deactivated, bot_code: nil, webhook_url: nil)
+     end
+   end
+ 
+   private
++    def normalize_webhook_url
++      self.webhook_url = webhook_url.to_s.strip.presence
++    end
++
+     def generate_bot_code
+       self.bot_code = SecureRandom.hex(24) if bot_code.blank?
+     end
+diff --git a/app/models/bot/webhook.rb b/app/models/bot/webhook.rb
+new file mode 100644
+index 0000000..b02cd3b
+--- /dev/null
++++ b/app/models/bot/webhook.rb
+@@ -0,0 +1,198 @@
++require "net/http"
++require "json"
++
++# Delivers one "mention" webhook to a bot and posts any synchronous reply
++# back into the room as the bot.
++#
++# The bot author configured the webhook URL themselves (bots/_form), so this
++# is an intentional outbound call to that author's endpoint — unlike link
++# unfurling, it is not pointed at arbitrary untrusted destinations, and it
++# is deliberately not routed through RestrictedHTTP's private-network
++# guard: self-hosted Campfires legitimately point webhooks at internal
++# services, and loopback receivers for local development. Every failure
++# (bad URL, timeout, non-2xx, …) is swallowed and logged: a bot that is
++# down must never break chat for the person who mentioned it. (Delivery
++# itself also runs in a background job — see Bot::WebhookJob.)
++class Bot::Webhook
++  OPEN_TIMEOUT = 5
++  READ_TIMEOUT = 30
++  WRITE_TIMEOUT = 5
++  MAX_REDIRECTS = 5
++  MAX_RESPONSE_SIZE = 1.megabyte
++
++  attr_reader :bot, :message
++
++  def initialize(bot:, message:)
++    @bot, @message = bot, message
++  end
++
++  def deliver
++    return unless bot.active? && bot.webhook_url.present?
++    return if message.creator_id == bot.id
++    return unless bot.memberships.exists?(room: message.room)
++
++    uri = parse_uri(bot.webhook_url)
++    return log_failure("invalid webhook URL") unless uri
++
++    response = post(uri, request_body)
++    handle_response(response)
++  rescue => error
++    log_failure("#{error.class}: #{error.message}")
++    nil
++  end
++
++  private
++    def parse_uri(url)
++      uri = URI.parse(url.to_s.strip)
++      uri if uri.is_a?(URI::HTTP) && uri.host.present?
++    rescue URI::InvalidURIError
++      nil
++    end
++
++    def request_body
++      JSON.generate(payload)
++    end
++
++    def payload
++      {
++        "event" => "mention",
++        "author" => { "id" => message.creator_id, "name" => message.creator.name },
++        "room" => {
++          "id" => message.room_id,
++          "name" => message.room.name,
++          "reply_to" => reply_to_path
++        },
++        "message" => {
++          "id" => message.id,
++          "body" => {
++            "text" => message.plain_text_body_without_mention_of(bot),
++            "html" => rich_text_html
++          },
++          "link" => message_link_path
++        }
++      }
++    end
++
++    def rich_text_html
++      message.body&.body&.to_html.to_s
++    rescue StandardError
++      ""
++    end
++
++    def reply_to_path
++      routes.bot_room_messages_path(message.room_id, bot.bot_code)
++    end
++
++    def message_link_path
++      routes.room_at_message_path(message.room_id, message.id)
++    end
++
++    def routes
++      Rails.application.routes.url_helpers
++    end
++
++    def post(uri, body)
++      method = :post
++      MAX_REDIRECTS.times do
++        response = perform_request(uri, method: method, body: method == :post ? body : nil)
++
++        location = response["location"]
++        return response unless response.is_a?(Net::HTTPRedirection) && location.present?
++
++        uri = URI.join(uri.to_s, location)
++        return response unless uri.is_a?(URI::HTTP) && uri.host.present?
++
++        # 307/308 preserve the payload; the other redirects become a GET,
++        # matching how browsers and HTTP clients rewrite them.
++        method = :get unless [ 307, 308 ].include?(response.code.to_i)
++      end
++
++      nil
++    end
++
++    def perform_request(uri, method:, body:)
++      Net::HTTP.start(uri.host, uri.port, use_ssl: uri.scheme == "https",
++        open_timeout: OPEN_TIMEOUT, read_timeout: READ_TIMEOUT, write_timeout: WRITE_TIMEOUT) do |http|
++        request = method == :post ? Net::HTTP::Post.new(uri) : Net::HTTP::Get.new(uri)
++        request["Content-Type"] = "application/json"
++        request.body = body if body
++
++        http.request(request) do |response|
++          # Read through read_body so an oversized reply is dropped rather
++          # than buffered whole, mirroring Opengraph::Fetch.
++          response.instance_variable_set(:@webhook_body, read_limited_body(response))
++          response
++        end
++      end
++    end
++
++    def read_limited_body(response)
++      return nil if response.content_length.to_i > MAX_RESPONSE_SIZE
++
++      StringIO.new.tap do |body|
++        response.read_body do |chunk|
++          return nil if body.string.bytesize + chunk.bytesize > MAX_RESPONSE_SIZE
++          body << chunk
++        end
++      end.string
++    rescue StandardError
++      nil
++    end
++
++    def handle_response(response)
++      return if response.nil?
++      return if response.code.to_i == 204
++
++      unless response.code.to_i == 200
++        log_failure("webhook returned HTTP #{response.code}")
++        return
++      end
++
++      body = response.instance_variable_get(:@webhook_body)
++      return if body.blank?
++
++      reply_body = rich_text_reply(response, body.to_s.dup.force_encoding(Encoding::UTF_8).scrub)
++      post_reply(reply_body) if reply_body.present?
++    end
++
++    def rich_text_reply(response, body)
++      case media_type(response)
++      when "text/html"
++        body if body.gsub(/<[^>]*>/, "").gsub(/\p{Zs}/, " ").strip.present?
++      when "text/plain", "", nil
++        plain_text_reply(body)
++      else
++        if media_type(response)&.start_with?("text/")
++          plain_text_reply(body.gsub(/<[^>]*>/, ""))
++        end
++      end
++    end
++
++    def media_type(response)
++      response["Content-Type"]&.split(";")&.first&.strip&.downcase
++    end
++
++    # Mirrors BotMessagesController#rich_text_body: escape the text first so
++    # markup shows up as written, then wrap each line like the composer.
++    def plain_text_reply(text)
++      return nil if text.strip.blank?
++
++      text.split(/\r\n|\r|\n/, -1).map do |line|
++        line.present? ? "<div>#{ERB::Util.html_escape(line)}</div>" : "<div><br></div>"
++      end.join
++    end
++
++    def post_reply(body)
++      reply = message.room.messages.create!(creator: bot, body: body)
++      reply.broadcast_create
++      reply
++    rescue => error
++      log_failure("posting reply failed: #{error.class}: #{error.message}")
++      nil
++    end
++
++    def log_failure(reason)
++      Rails.logger.warn("Bot webhook for bot #{bot.id} failed: #{reason}")
++      nil
++    end
++end
+diff --git a/app/models/message/mentionee.rb b/app/models/message/mentionee.rb
+index c109f9c..252b7ce 100644
+--- a/app/models/message/mentionee.rb
++++ b/app/models/message/mentionee.rb
+@@ -5,7 +5,44 @@ module Message::Mentionee
+     room.users.where(id: mentioned_users.map(&:id))
+   end
+ 
++  # Bots this message addresses that want a webhook callback: attachment
++  # mentions (the usual @-mention, resolved through mentionees) plus, as a
++  # fallback, room-member bots named in plain text ("@BotName …" typed
++  # without picking the autocomplete suggestion). Bots without a webhook
++  # URL, deactivated bots, and the message's own author are excluded so a
++  # bot can't loop on its own replies.
++  def webhook_bots
++    bots = mentionees.to_a.select { |user| user.is_a?(Bot) }
++
++    plain_text_bots.each do |bot|
++      bots << bot unless bots.any? { |known| known.id == bot.id }
++    end
++
++    bots.select { |bot| bot.id != creator_id && bot.active? && bot.webhook_url.present? }
++  end
++
++  # The message text with one bot's own @-mention removed, so it reads as
++  # the command addressed to that bot.
++  def plain_text_body_without_mention_of(bot)
++    text = plain_text_body.to_s.gsub("@#{bot.name}", "")
++    # The composer's autocomplete separates a mention attachment from the
++    # following text with a non-breaking space, which String#strip leaves
++    # behind. Normalize unicode spaces first so the command is clean.
++    text = text.gsub(/\p{Zs}/, " ")
++    text = text.gsub(/[ \t]+\n/, "\n").gsub(/\n[ \t]+/, "\n")
++    text.strip.gsub(/[ \t]{2,}/, " ")
++  end
++
+   private
++    def plain_text_bots
++      text = plain_text_body
++      return [] if text.blank?
++
++      room.users.where(type: "Bot").active.select do |bot|
++        bot.webhook_url.present? && text.match?(/@#{Regexp.escape(bot.name)}(?![\w])/)
++      end
++    end
++
+     def mentioned_users
+       if body.body
+         body.body.attachables.grep(User).uniq
+diff --git a/app/models/room.rb b/app/models/room.rb
+index 20865fc..cb746d9 100644
+--- a/app/models/room.rb
++++ b/app/models/room.rb
+@@ -48,6 +48,7 @@ class Room < ApplicationRecord
+   def receive(message)
+     unread_memberships(message)
+     push_later(message)
++    bot_webhooks_later(message)
+   end
+ 
+   def open?
+@@ -83,4 +84,10 @@ class Room < ApplicationRecord
+     def push_later(message)
+       Room::PushMessageJob.perform_later(self, message)
+     end
++
++    def bot_webhooks_later(message)
++      message.webhook_bots.each do |bot|
++        Bot::WebhookJob.perform_later(bot, message)
++      end
++    end
+ end
+diff --git a/app/views/bots/_form.html.erb b/app/views/bots/_form.html.erb
+index 616c18f..7c1622c 100644
+--- a/app/views/bots/_form.html.erb
++++ b/app/views/bots/_form.html.erb
+@@ -33,6 +33,15 @@
+     </label>
+   </div>
+ 
++  <div class="flex align-center gap">
++    <label class="flex align-center gap flex-item-grow txt-large input input--actor">
++      <%= form.text_field :webhook_url, class: "input", autocomplete: "off", inputmode: "url",
++            placeholder: "Webhook URL", aria: { label: "Webhook URL" },
++            data: { "1p-ignore": true } %>
++      <span class="for-screen-reader">Webhook URL</span>
++    </label>
++  </div>
++
+   <%= form.button class: "btn btn--reversed center txt-large", type: "submit", aria: { label: "Save changes" } do %>
+     <%= image_tag "check.svg", aria: { hidden: "true" }, size: 20 %>
+     <span class="for-screen-reader">Save changes</span>
+diff --git a/db/migrate/20261222120049_add_webhook_url_to_users.rb b/db/migrate/20261222120049_add_webhook_url_to_users.rb
+new file mode 100644
+index 0000000..e893392
+--- /dev/null
++++ b/db/migrate/20261222120049_add_webhook_url_to_users.rb
+@@ -0,0 +1,5 @@
++class AddWebhookUrlToUsers < ActiveRecord::Migration[8.1]
++  def change
++    add_column :users, :webhook_url, :string
++  end
++end
+diff --git a/db/schema.rb b/db/schema.rb
+index 617d830..31f84f2 100644
+--- a/db/schema.rb
++++ b/db/schema.rb
+@@ -10,7 +10,7 @@
+ #
+ # It's strongly recommended that you check this file into your version control system.
+ 
+-ActiveRecord::Schema[8.1].define(version: 2026_12_22_114546) do
++ActiveRecord::Schema[8.1].define(version: 2026_12_22_120049) do
+   create_table "accounts", force: :cascade do |t|
+     t.datetime "created_at", null: false
+     t.text "custom_styles"
+@@ -156,6 +156,7 @@ ActiveRecord::Schema[8.1].define(version: 2026_12_22_114546) do
+     t.integer "status", default: 0, null: false
+     t.string "type"
+     t.datetime "updated_at", null: false
++    t.string "webhook_url"
+     t.index ["bot_code"], name: "index_users_on_bot_code", unique: true
+     t.index ["creator_id"], name: "index_users_on_creator_id"
+     t.index ["email_address"], name: "index_users_on_email_address", unique: true
+diff --git a/docs/bots.md b/docs/bots.md
+index 502571f..d1f7834 100644
+--- a/docs/bots.md
++++ b/docs/bots.md
+@@ -72,6 +72,75 @@ unauthenticated and CSRF-exempt because callers are scripts/CI:
+   shows avatar, name, read-only "Bot code" field and an
+   "Edit <bot name>" link; an "Add a chat bot" button at the top.
+ - `/bots/new` and `/bots/:id/edit` share `bots/_form`: optional avatar
+-  upload, name field labelled/placeholdered "Name the bot", and a
+-  "Save changes" submit. Edit adds a "Delete this chat bot" button using
+-  Turbo's native `confirm()`.
++  upload, name field labelled/placeholdered "Name the bot", an optional
++  "Webhook URL" field (see below), and a "Save changes" submit. Edit adds
++  a "Delete this chat bot" button using Turbo's native `confirm()`.
++
++## Webhooks: talking to a bot
++
++A bot may have an optional `webhook_url` (`users.webhook_url`, normalized
++in `Bot#normalize_webhook_url`: stripped, blank → `nil`). The bot form's
++"Webhook URL" field is the only UI for it; saving the form with the field
++empty clears the URL (`BotsController#bot_params` special-cases a submitted
++blank value, because `compact_blank` would otherwise drop it and keep the
++old URL — a request that omits the key altogether, e.g. a rename, keeps
++the existing URL). Deleting a bot (`Bot#remove`) clears it too.
++
++Bots already appeared in the @-mention autocomplete through the existing
++`Autocompletable::UsersController` (it scopes to room members, or all
++users without a room, with no bot exclusion), and a selected bot becomes
++a normal mention attachment (`Message::Mentionee#mentioned_users`).
++
++When a message is created, `Room#receive` (the `after_create_commit` hook
++that also enqueues push notifications) enqueues one `Bot::WebhookJob` per
++addressed bot with a webhook configured (`Message#webhook_bots`: attachment
++mentionees that are bots, plus room-member bots named in plain text as a
++fallback; the author themselves and deactivated bots are excluded so a
++bot's own replies can't loop). Delivery is entirely in the background job
++(`Bot::Webhook`, mirroring `Room::MessagePusher`/`PushMessageJob`), so a
++slow or dead webhook never delays the person posting.
++
++Each delivery is a `POST` with `Content-Type: application/json`:
++
++```json
++{
++  "event": "mention",
++  "author": { "id": 7, "name": "Alice" },
++  "room":   { "id": 5, "name": "Ops", "reply_to": "/rooms/5/<bot_code>/messages" },
++  "message": {
++    "id": 118,
++    "body": {
++      "text": "restart the build please",
++      "html": "<div>…full rich-text body…</div>"
++    },
++    "link": "/rooms/5/@118"
++  }
++}
++```
++
++- `room.reply_to` is the bot's own posting URL for the room (the Posting
++  API above), so replies can also be posted out-of-band later.
++- `message.body.html` is the stored rich-text HTML verbatim
++  (`message.body.body.to_html`, including the mention attachment).
++- `message.body.text` is `plain_text_body` with that bot's `@Name`
++  stripped. Watch out: the composer's autocomplete terminates a mention
++  with a non-breaking space, which `strip` doesn't remove, so unicode
++  spaces are normalized to plain spaces before trimming/collapsing.
++- `message.link` is `room_at_message_path`, the deep link that pages the
++  room around that message. Paths are relative per the API contract.
++
++Replies: `204` (or any non-`200`) posts nothing. `200` with
++`text/plain` is converted exactly like the Posting API (escaped, one
++`<div>` per line); `200` with `text/html` is stored as rich text as-is.
++The reply is created as the bot and `broadcast_create`d like any bot
++message. Redirects (max 5) are followed, 307/308 preserving the POST.
++Timeouts are 5s open/write and 30s read; the response body is capped at
++1 MiB and read in chunks. Every failure (bad URL, timeout, HTTP error,
++oversized body) is logged and swallowed — a job retrying would just
++double-deliver.
++
++The webhook URL is set by the bot's author on purpose, so delivery is a
++plain `Net::HTTP` POST and deliberately does not go through
++`RestrictedHTTP::PrivateNetworkGuard` (that guard is for fetching
++arbitrary untrusted links; self-hosted Campfires legitimately point
++webhooks at internal or loopback services).
+diff --git a/test/controllers/autocompletable/users_controller_test.rb b/test/controllers/autocompletable/users_controller_test.rb
+index dbd1315..d27e4b3 100644
+--- a/test/controllers/autocompletable/users_controller_test.rb
++++ b/test/controllers/autocompletable/users_controller_test.rb
+@@ -37,4 +37,14 @@ class Autocompletable::UsersControllerTest < ActionDispatch::IntegrationTest
+       get autocompletable_users_url(room_id: rooms(:watercooler).id, format: :json), params: { query: "da" }
+     end
+   end
++
++  test "bots appear in mention autocomplete like people" do
++    bot = Bot.create!(name: "Deploy Bot", creator: users(:david), password: SecureRandom.urlsafe_base64(32))
++
++    get autocompletable_users_url(room_id: rooms(:pets).id, format: :json), params: { query: "dep" }
++
++    assert_response :success
++    assert_includes response.parsed_body.map { |entry| entry["name"] }, "Deploy Bot"
++    assert_includes response.parsed_body.map { |entry| entry["value"] }, bot.id
++  end
+ end
+diff --git a/test/controllers/bots_controller_test.rb b/test/controllers/bots_controller_test.rb
+index 2ee8390..b3c03e0 100644
+--- a/test/controllers/bots_controller_test.rb
++++ b/test/controllers/bots_controller_test.rb
+@@ -39,10 +39,46 @@ class BotsControllerTest < ActionDispatch::IntegrationTest
+ 
+     assert_response :success
+     assert_select "form input[name='bot[name]'][placeholder='Name the bot'][required]"
++    assert_select "form input[name='bot[webhook_url]'][placeholder='Webhook URL']"
+     assert_select "form input[type='file'][name='bot[avatar]']"
+     assert_select "form button", text: /Save changes/
+   end
+ 
++  test "create with a webhook URL saves it" do
++    post bots_url, params: { bot: { name: "Deploy Bot", webhook_url: "https://example.com/hook" } }
++
++    assert_redirected_to bots_url
++    assert_equal "https://example.com/hook", Bot.last.webhook_url
++  end
++
++  test "create with a blank webhook URL saves no webhook" do
++    post bots_url, params: { bot: { name: "Deploy Bot", webhook_url: "" } }
++
++    assert_redirected_to bots_url
++    assert_nil Bot.last.webhook_url
++  end
++
++  test "update changes the webhook URL and a blank value removes it" do
++    bot = create_bot(name: "Deploy Bot", creator: users(:jz))
++    bot.update!(webhook_url: "https://example.com/hook")
++
++    patch bot_url(bot), params: { bot: { name: "Deploy Bot", webhook_url: "https://example.com/other" } }
++    assert_equal "https://example.com/other", bot.reload.webhook_url
++
++    patch bot_url(bot), params: { bot: { name: "Deploy Bot", webhook_url: "" } }
++    assert_redirected_to bots_url
++    assert_nil bot.reload.webhook_url
++  end
++
++  test "update without a webhook URL keeps the existing one" do
++    bot = create_bot(name: "Deploy Bot", creator: users(:jz))
++    bot.update!(webhook_url: "https://example.com/hook")
++
++    patch bot_url(bot), params: { bot: { name: "Release Bot" } }
++
++    assert_equal "https://example.com/hook", bot.reload.webhook_url
++  end
++
+   test "create creates a bot belonging to the current user and redirects to the list" do
+     assert_difference -> { Bot.count }, 1 do
+       post bots_url, params: { bot: { name: "Deploy Bot" } }
+diff --git a/test/jobs/bot/webhook_job_test.rb b/test/jobs/bot/webhook_job_test.rb
+new file mode 100644
+index 0000000..a13a7de
+--- /dev/null
++++ b/test/jobs/bot/webhook_job_test.rb
+@@ -0,0 +1,134 @@
++require "test_helper"
++
++class Bot::WebhookJobTest < ActiveSupport::TestCase
++  include ActionCable::TestHelper
++
++  setup do
++    @bot = Bot.create!(name: "Deploy Bot", creator: users(:david), password: SecureRandom.urlsafe_base64(32),
++      webhook_url: "https://hooks.example.com/deploy")
++    @room = rooms(:pets)
++  end
++
++  test "mentioning a bot with a webhook enqueues delivery without blocking on it" do
++    message = nil
++    assert_enqueued_jobs 1, only: Bot::WebhookJob do
++      message = @room.messages.create!(creator: users(:david), body: mention_body_for(@bot, "restart the build please"), client_message_id: "hook1")
++    end
++
++    assert_equal [ @bot ], message.webhook_bots
++  end
++
++  test "a bot without a webhook URL is not called" do
++    @bot.update!(webhook_url: nil)
++    message = @room.messages.create!(creator: users(:david), body: mention_body_for(@bot, "restart please"), client_message_id: "hook2")
++
++    assert_empty message.webhook_bots
++    assert_no_enqueued_jobs only: Bot::WebhookJob do
++      @room.messages.create!(creator: users(:david), body: mention_body_for(@bot, "again"), client_message_id: "hook3")
++    end
++  end
++
++  test "plain-text mentions of a room-member bot also trigger the webhook" do
++    message = @room.messages.create!(creator: users(:david), body: "<div>@Deploy Bot restart please</div>", client_message_id: "hook4")
++
++    assert_equal [ @bot ], message.webhook_bots
++  end
++
++  test "delivers the mention payload as JSON" do
++    captured = nil
++    stub_request(:post, @bot.webhook_url).to_return { |request| captured = request; { status: 204 } }
++
++    message = @room.messages.create!(creator: users(:david), body: mention_body_for(@bot, "restart the build please"), client_message_id: "hook5")
++    Bot::WebhookJob.perform_now(@bot, message)
++
++    assert_equal "application/json", captured.headers["Content-Type"]
++    payload = JSON.parse(captured.body)
++    assert_equal "mention", payload["event"]
++    assert_equal({ "id" => users(:david).id, "name" => "David" }, payload["author"])
++    assert_equal @room.id, payload["room"]["id"]
++    assert_equal @room.name, payload["room"]["name"]
++    assert_equal "/rooms/#{@room.id}/#{@bot.bot_code}/messages", payload["room"]["reply_to"]
++    assert_equal message.id, payload["message"]["id"]
++    assert_equal "restart the build please", payload["message"]["body"]["text"]
++    assert_includes payload["message"]["body"]["html"], "<div>"
++    assert_includes payload["message"]["body"]["html"], "restart the build please"
++    assert_equal "/rooms/#{@room.id}/@#{message.id}", payload["message"]["link"]
++  end
++
++  test "stripped text drops the non-breaking space the composer puts after a mention" do
++    captured = nil
++    stub_request(:post, @bot.webhook_url).to_return { |request| captured = request; { status: 204 } }
++
++    message = @room.messages.create!(creator: users(:david), body: mention_body_for(@bot, "restart please", separator: "&nbsp;"), client_message_id: "hook5b")
++    Bot::WebhookJob.perform_now(@bot, message)
++
++    assert_equal "restart please", JSON.parse(captured.body)["message"]["body"]["text"]
++  end
++
++  test "a 200 text/plain reply is posted back into the room as the bot" do
++    stub_request(:post, @bot.webhook_url).to_return(status: 200, body: "Build restarted ✅", headers: { "Content-Type" => "text/plain; charset=utf-8" })
++    message = @room.messages.create!(creator: users(:david), body: mention_body_for(@bot, "restart please"), client_message_id: "hook6")
++
++    assert_difference -> { @room.messages.count }, 1 do
++      Bot::WebhookJob.perform_now(@bot, message)
++    end
++
++    reply = @room.messages.order(:created_at).last
++    assert_equal @bot, reply.creator
++    assert_equal "Build restarted ✅", reply.plain_text_body
++  end
++
++  test "a 200 text/plain reply keeps markup as written" do
++    stub_request(:post, @bot.webhook_url).to_return(status: 200, body: "<b>not bold</b>", headers: { "Content-Type" => "text/plain" })
++    message = @room.messages.create!(creator: users(:david), body: mention_body_for(@bot, "hi"), client_message_id: "hook7")
++
++    Bot::WebhookJob.perform_now(@bot, message)
++
++    assert_equal "<b>not bold</b>", @room.messages.order(:created_at).last.plain_text_body
++  end
++
++  test "a 200 text/html reply is posted with its formatting" do
++    stub_request(:post, @bot.webhook_url).to_return(status: 200, body: "<div>Deploy <strong>finished</strong></div>", headers: { "Content-Type" => "text/html; charset=utf-8" })
++    message = @room.messages.create!(creator: users(:david), body: mention_body_for(@bot, "deploy please"), client_message_id: "hook8")
++
++    Bot::WebhookJob.perform_now(@bot, message)
++
++    reply = @room.messages.order(:created_at).last
++    assert_equal @bot, reply.creator
++    assert_equal "Deploy finished", reply.plain_text_body
++  end
++
++  test "a 204 reply posts nothing" do
++    stub_request(:post, @bot.webhook_url).to_return(status: 204)
++    message = @room.messages.create!(creator: users(:david), body: mention_body_for(@bot, "hi"), client_message_id: "hook9")
++
++    assert_no_difference -> { @room.messages.count } do
++      Bot::WebhookJob.perform_now(@bot, message)
++    end
++  end
++
++  test "a failing webhook posts nothing and does not raise" do
++    stub_request(:post, @bot.webhook_url).to_return(status: 500, body: "boom")
++    message = @room.messages.create!(creator: users(:david), body: mention_body_for(@bot, "hi"), client_message_id: "hook10")
++
++    assert_no_difference -> { @room.messages.count } do
++      assert_nothing_raised { Bot::WebhookJob.perform_now(@bot, message) }
++    end
++  end
++
++  test "the bot's own reply does not re-trigger its webhook" do
++    stub_request(:post, @bot.webhook_url).to_return(status: 200, body: "@Deploy Bot done", headers: { "Content-Type" => "text/plain" })
++    message = @room.messages.create!(creator: users(:david), body: mention_body_for(@bot, "hi"), client_message_id: "hook11")
++
++    assert_no_enqueued_jobs only: Bot::WebhookJob do
++      Bot::WebhookJob.perform_now(@bot, message)
++    end
++  end
++
++  private
++    def mention_body_for(user, text, separator: " ")
++      attachment_body = ApplicationController.render(partial: "users/mention", locals: { user: user })
++      attachment = "<action-text-attachment sgid=\"#{user.attachable_sgid}\" content-type=\"application/vnd.campfire.mention\" content=\"#{attachment_body.gsub('"', '&quot;')}\"></action-text-attachment>"
++      "<div>#{attachment}#{separator}#{text}</div>"
++    end
++end

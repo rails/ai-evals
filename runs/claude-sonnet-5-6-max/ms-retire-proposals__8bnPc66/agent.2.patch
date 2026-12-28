@@ -1,0 +1,866 @@
+diff --git a/.dockerignore b/.dockerignore
+index c9b8c5b..f734c0a 100644
+--- a/.dockerignore
++++ b/.dockerignore
+@@ -8,6 +8,9 @@ config/secrets.yml
+ config/deploy-secrets.yml
+ config/maintenance.yml
+ 
++# Data saved by migrations before removing it: it holds personal data
++db/dumps
++
+ # Logfiles and tempfiles.
+ **/log/*
+ !**/log/.keep
+diff --git a/.gitignore b/.gitignore
+index ee42703..1aa1eb8 100644
+--- a/.gitignore
++++ b/.gitignore
+@@ -10,6 +10,9 @@
+ /config/deploy-secrets.yml
+ /config/maintenance.yml
+ 
++# Data saved by migrations before removing it: it holds personal data
++/db/dumps
++
+ # Logfiles and tempfiles.
+ log/*
+ !log/.keep
+diff --git a/config/deploy.rb b/config/deploy.rb
+index e02d8dc..5ae29cf 100644
+--- a/config/deploy.rb
++++ b/config/deploy.rb
+@@ -32,8 +32,9 @@ set :pty, true
+ set :use_sudo, false
+ 
+ set :linked_files, %w[config/database.yml config/secrets.yml]
++# db/dumps holds the only copy of data removed from the database: it must outlive releases
+ set :linked_dirs, %w[.bundle log tmp public/system public/assets
+-                     public/ckeditor_assets public/machine_learning/data storage]
++                     public/ckeditor_assets public/machine_learning/data storage db/dumps]
+ 
+ set :keep_releases, 5
+ 
+diff --git a/db/migrate/20261224090000_remove_citizen_proposal_tables_and_columns.rb b/db/migrate/20261224090000_remove_citizen_proposal_tables_and_columns.rb
+new file mode 100644
+index 0000000..cfa5fd7
+--- /dev/null
++++ b/db/migrate/20261224090000_remove_citizen_proposal_tables_and_columns.rb
+@@ -0,0 +1,239 @@
++require "csv"
++require "socket"
++
++# Second deploy of the removal of citizen proposals, see docs/REMOVAL.md.
++#
++# Drops the tables and columns of citizen proposals, and deletes the rows which
++# can only be recognised through them. Everything it removes is saved first, to
++# CSV files under db/dumps/.
++#
++# The servers of the previous release keep serving while this runs. It is written
++# in plain SQL so that it never depends on application code.
++class RemoveCitizenProposalTablesAndColumns < ActiveRecord::Migration[8.0]
++  DROPPED_TABLES = %w[
++    dashboard_administrator_tasks dashboard_executed_actions dashboard_actions links
++    proposal_notifications proposal_translations proposals
++  ].freeze
++
++  DROPPED_COLUMNS = {
++    "map_locations" => %w[proposal_id],
++    "poll_questions" => %w[proposal_id],
++    "polls" => %w[related_type related_id],
++    "notifications" => %w[emailed_at],
++    "tags" => %w[proposals_count],
++    "users" => %w[email_digest failed_email_digests_count recommended_proposals]
++  }.freeze
++
++  # Used by the running site, and locked by the drops. They are locked in the order
++  # the site locks them: rows before the ones they point to, users last
++  TABLES_IN_USE = %w[map_locations poll_questions polls communities tags notifications users].freeze
++
++  # Polymorphic associations which can point at the records being deleted
++  POINTERS = {
++    "activities" => "actionable",
++    "documents" => "documentable",
++    "flags" => "flaggable",
++    "follows" => "followable",
++    "images" => "imageable",
++    "notifications" => "notifiable",
++    "remote_translations" => "remote_translatable",
++    "reports" => "process",
++    "sdg_relations" => "relatable",
++    "sdg_reviews" => "relatable",
++    "votation_types" => "questionable",
++    "votes" => "votable"
++  }.freeze
++
++  def up
++    create_dump_folder
++
++    # Nothing may write to these between being saved and being dropped. Reading
++    # has to stay possible until the end: adding a poll question makes PostgreSQL
++    # check poll_questions.proposal_id against proposals, even when it's empty
++    lock_tables(DROPPED_TABLES, "SHARE")
++    DROPPED_TABLES.each { |table| save("tables/#{table}", "SELECT * FROM #{table} ORDER BY id") }
++
++    list_retired_records
++    count_retired_notifications
++    delete_retired_rows
++    DROPPED_COLUMNS.each { |table, columns| save_columns(table, columns) }
++    finish_dump
++
++    # Only quick changes from here on: the site waits for these tables until the end
++    lock_tables(TABLES_IN_USE + DROPPED_TABLES, "ACCESS EXCLUSIVE")
++    update_notification_counters
++    DROPPED_COLUMNS.each { |table, columns| columns.each { |column| remove_column table, column } }
++    DROPPED_TABLES.each { |table| drop_table table }
++
++    say "The removed data is in #{File.realpath(@folder)} on #{Socket.gethostname}. Keep it"
++  end
++
++  def down
++    raise ActiveRecord::IrreversibleMigration, "The removed data is in db/dumps, see docs/REMOVAL.md"
++  end
++
++  private
++
++    def list_retired_records
++      connection.execute "CREATE TEMPORARY TABLE retired_records (type text, id bigint) ON COMMIT DROP"
++
++      # Polls created from a proposal's dashboard, hidden ones too
++      retire "Poll", "SELECT id FROM polls WHERE related_type IS NOT NULL"
++      retire "Poll::Question", "SELECT id FROM poll_questions WHERE poll_id IN (#{retired("Poll")})"
++      retire "Poll::Question::Option",
++             "SELECT id FROM poll_question_answers WHERE question_id IN (#{retired("Poll::Question")})"
++
++      # Communities of proposals, never one of a budget investment or a legislation proposal
++      retire "Community", <<~SQL
++        SELECT id FROM communities
++        WHERE id IN (SELECT community_id FROM proposals)
++          AND id NOT IN (SELECT community_id FROM budget_investments WHERE community_id IS NOT NULL)
++          AND id NOT IN (SELECT community_id FROM legislation_proposals WHERE community_id IS NOT NULL)
++      SQL
++      retire "Topic", "SELECT id FROM topics WHERE community_id IN (#{retired("Community")})"
++
++      # Comments on any of the above, replies included
++      retire "Comment", "SELECT id FROM comments WHERE #{pointing_at_retired("commentable")}"
++    end
++
++    def retire(type, ids)
++      connection.execute <<~SQL
++        INSERT INTO retired_records SELECT #{connection.quote(type)}, id FROM (#{ids}) AS records
++      SQL
++    end
++
++    def retired(type)
++      "SELECT id FROM retired_records WHERE type = #{connection.quote(type)}"
++    end
++
++    def pointing_at_retired(association)
++      "(#{association}_type, #{association}_id) IN (SELECT type, id FROM retired_records)"
++    end
++
++    def delete_retired_rows
++      POINTERS.each { |table, association| save_and_delete(table, pointing_at_retired(association)) }
++
++      polls = retired("Poll")
++      questions = retired("Poll::Question")
++      options = retired("Poll::Question::Option")
++      booth_assignments = "SELECT id FROM poll_booth_assignments WHERE poll_id IN (#{polls})"
++      ballot_sheets = "SELECT id FROM poll_ballot_sheets WHERE poll_id IN (#{polls})"
++
++      # In the order foreign keys require
++      save_and_delete "comment_translations", "comment_id IN (#{retired("Comment")})"
++      save_and_delete "comments", "id IN (#{retired("Comment")})"
++      save_and_delete "topics", "id IN (#{retired("Topic")})"
++      save_and_delete "poll_answers", "question_id IN (#{questions})"
++      save_and_delete "poll_partial_results", "question_id IN (#{questions})"
++      save_and_delete "poll_recounts", "booth_assignment_id IN (#{booth_assignments})"
++      save_and_delete "poll_voters", "poll_id IN (#{polls})"
++      save_and_delete "poll_ballots", "ballot_sheet_id IN (#{ballot_sheets})"
++      save_and_delete "poll_ballot_sheets", "poll_id IN (#{polls})"
++      save_and_delete "poll_officer_assignments", "booth_assignment_id IN (#{booth_assignments})"
++      save_and_delete "poll_booth_assignments", "poll_id IN (#{polls})"
++      save_and_delete "geozones_polls", "poll_id IN (#{polls})"
++      save_and_delete "poll_question_answer_videos", "answer_id IN (#{options})"
++      save_and_delete "poll_question_answer_translations", "poll_question_answer_id IN (#{options})"
++      save_and_delete "poll_question_answers", "id IN (#{options})"
++      save_and_delete "poll_question_translations", "poll_question_id IN (#{questions})"
++      save_and_delete "poll_questions", "id IN (#{questions})"
++      save_and_delete "poll_translations", "poll_id IN (#{polls})"
++      save_and_delete "polls", "id IN (#{polls})"
++
++      # Proposals, saved above, have to let go of their communities first
++      connection.execute "UPDATE proposals SET community_id = NULL"
++      save_and_delete "communities", "id IN (#{retired("Community")})"
++
++      save_and_delete "map_locations", "proposal_id IS NOT NULL AND investment_id IS NULL"
++    end
++
++    def count_retired_notifications
++      connection.execute <<~SQL
++        CREATE TEMPORARY TABLE retired_notification_counts ON COMMIT DROP AS
++          SELECT user_id, count(*) AS total FROM notifications
++          WHERE #{pointing_at_retired("notifiable")}
++          GROUP BY user_id
++      SQL
++    end
++
++    def update_notification_counters
++      connection.execute <<~SQL
++        UPDATE users SET notifications_count = users.notifications_count - counts.total
++        FROM retired_notification_counts AS counts
++        WHERE users.id = counts.user_id
++      SQL
++    end
++
++    def create_dump_folder
++      name = "#{Time.current.utc.strftime("%Y%m%d%H%M%S")}_#{connection.current_schema}_citizen_proposals"
++      @folder = Rails.root.join("db", "dumps", name)
++      @saved = {}
++
++      # The files hold personal data, so only the user running the deploy may read them
++      FileUtils.mkdir_p(@folder.dirname, mode: 0700)
++      Dir.mkdir(@folder, 0700)
++      %w[tables rows columns].each { |kind| Dir.mkdir(@folder.join(kind), 0700) }
++    end
++
++    def save_and_delete(table, condition)
++      save("rows/#{table}", "DELETE FROM #{table} WHERE #{condition} RETURNING *")
++    end
++
++    def save_columns(table, columns)
++      with_a_value = columns.map { |column| "#{column} IS NOT NULL" }.join(" OR ")
++
++      save("columns/#{table}",
++           "SELECT id, #{columns.join(", ")} FROM #{table} WHERE #{with_a_value} ORDER BY id")
++    end
++
++    # Writes the result of the query to a file, and checks the file holds all of it
++    def save(name, query)
++      path = @folder.join("#{name}.csv")
++      database = connection.raw_connection
++
++      result = File.open(path, "wbx", 0600) do |file|
++        copy = database.copy_data("COPY (#{query}) TO STDOUT WITH (FORMAT csv, HEADER true)") do
++          while (line = database.get_copy_data)
++            file.write(line)
++          end
++        end
++        file.fsync
++        copy
++      end
++
++      rows = CSV.foreach(path, headers: true, encoding: "utf-8").count
++      raise "#{path} holds #{rows} rows instead of #{result.cmd_tuples}" if rows != result.cmd_tuples
++
++      @saved["#{name}.csv"] = rows
++    end
++
++    def finish_dump
++      lines = [["file", "rows"], *@saved].map { |line| CSV.generate_line(line) }
++      File.write(@folder.join("manifest.csv"), lines.join, perm: 0600)
++
++      [@folder.dirname, @folder, *@folder.children.select(&:directory?)].each do |folder|
++        File.open(folder, &:fsync)
++      end
++
++      say "Saved #{@saved.values.sum} rows to #{@saved.size} files"
++    end
++
++    # Waits only briefly for busy tables, and tries again: requests queueing behind
++    # this lock are never held for long, and the migration gives up before PostgreSQL
++    # would settle a deadlock by aborting one of them
++    def lock_tables(tables, mode)
++      30.times do
++        connection.transaction(requires_new: true) do
++          connection.execute "SET LOCAL statement_timeout = '800ms'"
++          connection.execute "LOCK TABLE #{tables.join(", ")} IN #{mode} MODE"
++          connection.execute "SET LOCAL statement_timeout TO DEFAULT"
++        end
++        return
++      rescue ActiveRecord::QueryCanceled, ActiveRecord::Deadlocked
++        say "Tables in use, trying again in 2 seconds"
++        sleep 2
++      end
++
++      raise "Could not lock #{tables.join(", ")}. Nothing has been removed: deploy again later"
++    end
++end
+diff --git a/db/schema.rb b/db/schema.rb
+index c414742..0f9d640 100644
+--- a/db/schema.rb
++++ b/db/schema.rb
+@@ -10,7 +10,7 @@
+ #
+ # It's strongly recommended that you check this file into your version control system.
+ 
+-ActiveRecord::Schema[8.0].define(version: 2026_08_28_184039) do
++ActiveRecord::Schema[8.0].define(version: 2026_12_24_090000) do
+   # These are extensions that must be enabled in order to support this database
+   enable_extension "pg_catalog.plpgsql"
+   enable_extension "pg_trgm"
+@@ -464,43 +464,6 @@ ActiveRecord::Schema[8.0].define(version: 2026_08_28_184039) do
+     t.index ["cookie"], name: "index_cookies_vendors_on_cookie", unique: true
+   end
+ 
+-  create_table "dashboard_actions", id: :serial, force: :cascade do |t|
+-    t.string "title", limit: 80
+-    t.text "description"
+-    t.boolean "request_to_administrators", default: false
+-    t.integer "day_offset", default: 0
+-    t.integer "required_supports", default: 0
+-    t.integer "order", default: 0
+-    t.boolean "active", default: true
+-    t.datetime "hidden_at", precision: nil
+-    t.integer "action_type", default: 0, null: false
+-    t.string "short_description"
+-    t.datetime "created_at", precision: nil
+-    t.datetime "updated_at", precision: nil
+-    t.boolean "published_proposal", default: false
+-  end
+-
+-  create_table "dashboard_administrator_tasks", id: :serial, force: :cascade do |t|
+-    t.string "source_type"
+-    t.integer "source_id"
+-    t.integer "user_id"
+-    t.datetime "executed_at", precision: nil
+-    t.datetime "created_at", precision: nil, null: false
+-    t.datetime "updated_at", precision: nil, null: false
+-    t.index ["source_type", "source_id"], name: "index_dashboard_administrator_tasks_on_source"
+-    t.index ["user_id"], name: "index_dashboard_administrator_tasks_on_user_id"
+-  end
+-
+-  create_table "dashboard_executed_actions", id: :serial, force: :cascade do |t|
+-    t.integer "proposal_id"
+-    t.integer "action_id"
+-    t.datetime "executed_at", precision: nil
+-    t.datetime "created_at", precision: nil, null: false
+-    t.datetime "updated_at", precision: nil, null: false
+-    t.index ["action_id"], name: "index_proposal_action"
+-    t.index ["proposal_id"], name: "index_dashboard_executed_actions_on_proposal_id"
+-  end
+-
+   create_table "debate_translations", id: :serial, force: :cascade do |t|
+     t.integer "debate_id", null: false
+     t.string "locale", null: false
+@@ -869,16 +832,6 @@ ActiveRecord::Schema[8.0].define(version: 2026_08_28_184039) do
+     t.index ["legislation_process_id"], name: "index_legislation_questions_on_legislation_process_id"
+   end
+ 
+-  create_table "links", id: :serial, force: :cascade do |t|
+-    t.string "label"
+-    t.string "url"
+-    t.string "linkable_type"
+-    t.integer "linkable_id"
+-    t.datetime "created_at", precision: nil, null: false
+-    t.datetime "updated_at", precision: nil, null: false
+-    t.index ["linkable_type", "linkable_id"], name: "index_links_on_linkable_type_and_linkable_id"
+-  end
+-
+   create_table "local_census_records", id: :serial, force: :cascade do |t|
+     t.string "document_number", null: false
+     t.string "document_type", null: false
+@@ -928,10 +881,8 @@ ActiveRecord::Schema[8.0].define(version: 2026_08_28_184039) do
+     t.float "latitude"
+     t.float "longitude"
+     t.integer "zoom"
+-    t.integer "proposal_id"
+     t.integer "investment_id"
+     t.index ["investment_id"], name: "index_map_locations_on_investment_id"
+-    t.index ["proposal_id"], name: "index_map_locations_on_proposal_id"
+   end
+ 
+   create_table "milestone_statuses", id: :serial, force: :cascade do |t|
+@@ -993,7 +944,6 @@ ActiveRecord::Schema[8.0].define(version: 2026_08_28_184039) do
+     t.string "notifiable_type"
+     t.integer "notifiable_id"
+     t.integer "counter", default: 1
+-    t.datetime "emailed_at", precision: nil
+     t.datetime "read_at", precision: nil
+     t.index ["user_id"], name: "index_notifications_on_user_id"
+   end
+@@ -1130,7 +1080,6 @@ ActiveRecord::Schema[8.0].define(version: 2026_08_28_184039) do
+   end
+ 
+   create_table "poll_questions", id: :serial, force: :cascade do |t|
+-    t.integer "proposal_id"
+     t.integer "poll_id"
+     t.integer "author_id"
+     t.string "author_visible_name"
+@@ -1141,7 +1090,6 @@ ActiveRecord::Schema[8.0].define(version: 2026_08_28_184039) do
+     t.tsvector "tsv"
+     t.index ["author_id"], name: "index_poll_questions_on_author_id"
+     t.index ["poll_id"], name: "index_poll_questions_on_poll_id"
+-    t.index ["proposal_id"], name: "index_poll_questions_on_proposal_id"
+     t.index ["tsv"], name: "index_poll_questions_on_tsv", using: :gin
+   end
+ 
+@@ -1226,12 +1174,9 @@ ActiveRecord::Schema[8.0].define(version: 2026_08_28_184039) do
+     t.datetime "created_at", precision: nil
+     t.datetime "updated_at", precision: nil
+     t.integer "budget_id"
+-    t.string "related_type"
+-    t.integer "related_id"
+     t.tsvector "tsv"
+     t.index ["budget_id"], name: "index_polls_on_budget_id", unique: true
+     t.index ["geozone_restricted"], name: "index_polls_on_geozone_restricted"
+-    t.index ["related_type", "related_id"], name: "index_polls_on_related_type_and_related_id"
+     t.index ["starts_at", "ends_at"], name: "index_polls_on_starts_at_and_ends_at"
+   end
+ 
+@@ -1254,69 +1199,6 @@ ActiveRecord::Schema[8.0].define(version: 2026_08_28_184039) do
+     t.datetime "updated_at", precision: nil, null: false
+   end
+ 
+-  create_table "proposal_notifications", id: :serial, force: :cascade do |t|
+-    t.string "title"
+-    t.text "body"
+-    t.integer "author_id"
+-    t.integer "proposal_id"
+-    t.datetime "created_at", precision: nil, null: false
+-    t.datetime "updated_at", precision: nil, null: false
+-    t.boolean "moderated", default: false
+-    t.datetime "hidden_at", precision: nil
+-    t.datetime "ignored_at", precision: nil
+-    t.datetime "confirmed_hide_at", precision: nil
+-    t.tsvector "tsv"
+-    t.index ["tsv"], name: "index_proposal_notifications_on_tsv", using: :gin
+-  end
+-
+-  create_table "proposal_translations", id: :serial, force: :cascade do |t|
+-    t.integer "proposal_id", null: false
+-    t.string "locale", null: false
+-    t.datetime "created_at", precision: nil, null: false
+-    t.datetime "updated_at", precision: nil, null: false
+-    t.string "title"
+-    t.text "description"
+-    t.text "summary"
+-    t.text "retired_explanation"
+-    t.datetime "hidden_at", precision: nil
+-    t.index ["hidden_at"], name: "index_proposal_translations_on_hidden_at"
+-    t.index ["locale"], name: "index_proposal_translations_on_locale"
+-    t.index ["proposal_id"], name: "index_proposal_translations_on_proposal_id"
+-  end
+-
+-  create_table "proposals", id: :serial, force: :cascade do |t|
+-    t.integer "author_id"
+-    t.datetime "hidden_at", precision: nil
+-    t.integer "flags_count", default: 0
+-    t.datetime "ignored_flag_at", precision: nil
+-    t.integer "cached_votes_up", default: 0
+-    t.integer "comments_count", default: 0
+-    t.datetime "confirmed_hide_at", precision: nil
+-    t.bigint "hot_score", default: 0
+-    t.integer "confidence_score", default: 0
+-    t.datetime "created_at", precision: nil, null: false
+-    t.datetime "updated_at", precision: nil, null: false
+-    t.string "responsible_name", limit: 60
+-    t.string "video_url"
+-    t.tsvector "tsv"
+-    t.integer "geozone_id"
+-    t.datetime "retired_at", precision: nil
+-    t.string "retired_reason"
+-    t.integer "community_id"
+-    t.datetime "published_at", precision: nil
+-    t.boolean "selected", default: false
+-    t.index ["author_id", "hidden_at"], name: "index_proposals_on_author_id_and_hidden_at"
+-    t.index ["author_id"], name: "index_proposals_on_author_id"
+-    t.index ["cached_votes_up"], name: "index_proposals_on_cached_votes_up"
+-    t.index ["community_id"], name: "index_proposals_on_community_id"
+-    t.index ["confidence_score"], name: "index_proposals_on_confidence_score"
+-    t.index ["geozone_id"], name: "index_proposals_on_geozone_id"
+-    t.index ["hidden_at"], name: "index_proposals_on_hidden_at"
+-    t.index ["hot_score"], name: "index_proposals_on_hot_score"
+-    t.index ["selected"], name: "index_proposals_on_selected"
+-    t.index ["tsv"], name: "index_proposals_on_tsv", using: :gin
+-  end
+-
+   create_table "related_content_scores", id: :serial, force: :cascade do |t|
+     t.integer "user_id"
+     t.integer "related_content_id"
+@@ -1527,7 +1409,6 @@ ActiveRecord::Schema[8.0].define(version: 2026_08_28_184039) do
+     t.string "name", limit: 160
+     t.integer "taggings_count", default: 0
+     t.integer "debates_count", default: 0
+-    t.integer "proposals_count", default: 0
+     t.string "kind"
+     t.integer "budget_investments_count", default: 0
+     t.integer "legislation_proposals_count", default: 0
+@@ -1536,7 +1417,6 @@ ActiveRecord::Schema[8.0].define(version: 2026_08_28_184039) do
+     t.index ["legislation_processes_count"], name: "index_tags_on_legislation_processes_count"
+     t.index ["legislation_proposals_count"], name: "index_tags_on_legislation_proposals_count"
+     t.index ["name"], name: "index_tags_on_name", unique: true
+-    t.index ["proposals_count"], name: "index_tags_on_proposals_count"
+   end
+ 
+   create_table "tenants", id: :serial, force: :cascade do |t|
+@@ -1611,16 +1491,13 @@ ActiveRecord::Schema[8.0].define(version: 2026_08_28_184039) do
+     t.integer "geozone_id"
+     t.string "gender", limit: 10
+     t.datetime "date_of_birth", precision: nil
+-    t.boolean "email_digest"
+     t.boolean "email_on_direct_message"
+     t.boolean "official_position_badge", default: false
+     t.datetime "password_changed_at", precision: nil, default: "2015-01-01 01:01:01", null: false
+     t.boolean "created_from_signature", default: false
+-    t.integer "failed_email_digests_count", default: 0
+     t.text "former_users_data_log", default: ""
+     t.boolean "public_interests", default: false
+     t.boolean "recommended_debates"
+-    t.boolean "recommended_proposals"
+     t.string "subscriptions_token"
+     t.integer "failed_attempts", default: 0, null: false
+     t.datetime "locked_at", precision: nil
+@@ -1770,9 +1647,6 @@ ActiveRecord::Schema[8.0].define(version: 2026_08_28_184039) do
+   add_foreign_key "budget_investments", "communities"
+   add_foreign_key "budget_valuators", "budgets"
+   add_foreign_key "budget_valuators", "valuators"
+-  add_foreign_key "dashboard_administrator_tasks", "users"
+-  add_foreign_key "dashboard_executed_actions", "dashboard_actions", column: "action_id"
+-  add_foreign_key "dashboard_executed_actions", "proposals"
+   add_foreign_key "documents", "users"
+   add_foreign_key "failed_census_calls", "poll_officers"
+   add_foreign_key "failed_census_calls", "users"
+@@ -1802,13 +1676,11 @@ ActiveRecord::Schema[8.0].define(version: 2026_08_28_184039) do
+   add_foreign_key "poll_question_answer_videos", "poll_question_answers", column: "answer_id"
+   add_foreign_key "poll_question_answers", "poll_questions", column: "question_id"
+   add_foreign_key "poll_questions", "polls"
+-  add_foreign_key "poll_questions", "proposals"
+   add_foreign_key "poll_questions", "users", column: "author_id"
+   add_foreign_key "poll_recounts", "poll_booth_assignments", column: "booth_assignment_id"
+   add_foreign_key "poll_recounts", "poll_officer_assignments", column: "officer_assignment_id"
+   add_foreign_key "poll_voters", "polls"
+   add_foreign_key "polls", "budgets"
+-  add_foreign_key "proposals", "communities"
+   add_foreign_key "related_content_scores", "related_contents"
+   add_foreign_key "related_content_scores", "users"
+   add_foreign_key "sdg_managers", "users"
+diff --git a/docs/REMOVAL.md b/docs/REMOVAL.md
+index c8e19f2..e1cae7e 100644
+--- a/docs/REMOVAL.md
++++ b/docs/REMOVAL.md
+@@ -9,11 +9,14 @@ The council has retired *citizen proposals*. Legislation processes have proposal
+ 
+ | Deploy | What it does | State |
+ |---|---|---|
+-| 1 | Removes the code. Changes no database structure and deletes no data. | **Prepared, not shipped.** The changes are in the working folder, not committed. |
+-| 2 | Saves to files, then removes the proposal tables and columns | Not started |
++| 1 | Removes the code. Changes no database structure and deletes no data. | **Shipped** to every server (confirmed by the site's owner, 2026-12-24). |
++| 2 | Saves to files, then removes the proposal tables and columns, dashboard polls and proposal communities | **Prepared, not shipped.** Read "Shipping deploy 2" first. |
+ | 3 | Saves to files, then deletes leftover rows and the temporary code | Not started |
+ 
+-When deploy 1 has shipped, write the date here and start deploy 2.
++When deploy 2 has shipped, write the date here, record where the saved files are, and start deploy 3.
++
++Nothing has been committed by these sessions. When deploy 2 was prepared, deploy 1's changes were
++staged in git and deploy 2's were on top of them, not staged.
+ 
+ ## Rules for every deploy
+ 
+@@ -23,7 +26,139 @@ When deploy 1 has shipped, write the date here and start deploy 2.
+ 4. We ship English and Spanish. `spec/i18n_spec.rb` checks English; translators do Spanish later.
+ 5. The development database is the one the deploys migrate: try things on scratch copies only.
+ 
+-## Deploy 1: the code
++## Shipping deploy 2
++
++This deploy removes data. It saves a copy first, into `db/dumps/`.
++
++### Before
++
++1. Ask the hosting person how the site is deployed:
++   - **Capistrano** (`config/deploy.rb`): nothing to set up. This release adds `db/dumps` to the
++     shared folders, so the files land in `shared/db/dumps` on the database server.
++   - **Docker or anything else**: `db/dumps` must be on storage that survives the next deploy (a
++     volume, for instance). Set that up first, or the only copy is lost with the old container.
++2. Ship it the same way as deploy 1. Make sure the **new** file in `db/migrate/` goes with it:
++   `git commit -a` leaves new files out. (The Capistrano setup here still points at the public
++   Consul Democracy repository, `lib/consul/repository.rb`, so it is worth asking how deploy 1
++   reached the servers.)
++3. Take a normal database backup just before, and do not deploy while a backup job is running.
++4. Pick a quiet time.
++
++### After
++
++1. Check the saved files are there: a new folder for the site, and one per extra tenant, each with a
++   `manifest.csv`.
++   - With Capistrano, look on the database server in `shared/db/dumps/`, inside the site's deploy
++     folder. Do not expect the deploy to say so: it hides what migrations print (`log_level` is
++     `:info`). If the folder is under `releases/` instead, copy it somewhere safe at once, because
++     old releases get deleted.
++   - Otherwise, the migration's output has the line `The removed data is in …` with the path.
++2. Copy the folder somewhere safe and keep it. It holds personal data (including national ID
++   numbers), so only people allowed to see that should have access.
++3. Open the home page, a debate, a budget investment, the polls page, the proposals of a
++   legislation process and the admin home page.
++
++**If the migration fails**, it removes nothing from the site (or tenant) it failed on, and the old
++release keeps working. With `Could not lock … Nothing has been removed`, the site was too busy:
++deploy again at a quieter time. For anything else (a full disk, say), fix the cause first. A failed
++run can leave a folder in `db/dumps` behind: the one to rely on is the newest one for each tenant
++(names start with the date and time).
++
++**Going back:** only to the release running now (deploy 1), which works with the new database.
++Never go back to anything older. The migration cannot be undone by `db:rollback`.
++
++If your deploy migrates this project folder's database, the files appear in `db/dumps/` here. Git
++ignores them, so take care that no clean-up (`git clean -x`, a fresh checkout) deletes them.
++
++## Deploy 2: what it does
++
++One migration, `db/migrate/20261224090000_remove_citizen_proposal_tables_and_columns.rb`, run for
++every tenant, in one transaction:
++
++- **Drops the tables** `proposals`, `proposal_translations`, `proposal_notifications`,
++  `dashboard_actions`, `dashboard_executed_actions`, `dashboard_administrator_tasks`, `links`.
++- **Drops the columns** `map_locations.proposal_id`, `poll_questions.proposal_id`,
++  `polls.related_type` and `related_id`, `notifications.emailed_at`, `tags.proposals_count`,
++  `users.email_digest`, `failed_email_digests_count` and `recommended_proposals`.
++- **Deletes rows** that could not be recognised once those are gone: dashboard polls with
++  everything hanging from them (votes cast in them too), the proposals' communities with their
++  topics, the comments on all of these, and map locations that belonged only to a proposal. It
++  lowers `users.notifications_count` by the notifications removed.
++
++Also: `config/deploy.rb` shares `db/dumps` between releases; `.gitignore` and `.dockerignore` leave
++it out; `db/schema.rb` is updated; `spec/requests/retired_proposals_spec.rb` no longer creates a
++dashboard poll.
++
++The images and documents **rows** of dashboard polls are deleted, but their uploaded files and
++Active Storage records are **kept** for deploy 3 to decide.
++
++### The saved files
++
++`db/dumps/<time>_<tenant>_citizen_proposals/`, where `<tenant>` is `public` for the main site.
++`tables/` has each dropped table, `rows/` the deleted rows of the tables that stay, `columns/` the
++dropped columns with each row's `id`, and `manifest.csv` the number of rows in every file.
++
++### Restoring from them (for a developer)
++
++CSV with a header line. An empty field is NULL and `""` is an empty string. Load with
++`\copy <table> ("col1", "col2", …) FROM '<file>' WITH (FORMAT csv, HEADER true)`, listing the
++columns from the header, quoted (one is called `order`).
++
++1. Create the dropped tables and columns again, as the previous release's `db/schema.rb` describes
++   them, but without defaults on the columns and without their foreign keys for now. Copy only
++   those parts: **loading the whole schema file empties the database.**
++2. Load `tables/`, then `rows/`, parents before children.
++3. `columns/`: load each file into a temporary table and `UPDATE` by `id`.
++4. Add the defaults and foreign keys.
++5. Add back to each `users.notifications_count` the user's rows in `rows/notifications.csv`.
++
++## Deploy 3: tidy up (plan)
++
++Start only when deploy 2 is running on every server and its files are safe. Do not leave it too
++long: the temporary filters add a little work to every query for comments, topics, polls and
++notifications.
++
++**Uploaded files first.** A nightly job (`files:remove_old_cached_attachments`) purges every Active
++Storage blob more than a day old that has no attachment, **file included**. Before deleting any
++attachment record, save the `active_storage_attachments`, `active_storage_blobs` and
++`active_storage_variant_records` rows, and ask the owner whether to keep copies of the files (copy
++them before the job runs).
++
++Save to files, then delete, for every tenant:
++
++- Rows pointing at `Proposal` or `ProposalNotification`: comments (hidden ones and replies too),
++  their `comment_translations` (that is where the text is) and the votes and flags on them; votes,
++  flags, follows, taggings (then recount `tags.taggings_count`), activities, notifications (then
++  lower `users.notifications_count`, as deploy 2 did), documents, images, related contents and
++  their scores, SDG links and reviews, remote translations, ML summary comments, milestones (with
++  translations), progress bars, signature sheets and their signatures. Include activities and
++  notifications about the deleted comments.
++- Documents of dashboard actions, and the Active Storage records of all deleted documents and
++  images, including those deploy 2 deleted (their ids are in its `rows/images.csv` and
++  `rows/documents.csv`).
++- These `settings` rows: `process.proposals`, `sdg.process.proposals`,
++  `homepage.widgets.feeds.proposals`, `feature.featured_proposals`, `featured_proposals_number`,
++  `feature.user.recommendations_on_proposals`, `feature.dashboard.notification_emails`,
++  `months_to_archive_proposals`, `proposal_notification_minimum_interval_in_days` and the eight
++  starting with `proposals.`.
++- The `proposals` widget feed and web section (with its banner sections), `i18n_contents` about
++  proposals, queued or failed `delayed_jobs` that mention them, and the generated
++  `public/machine_learning/data/*proposals*.json` files (copy first).
++- Editorial content still linking to `/proposals`, and newsletters or admin notifications addressed
++  to `proposal_authors`: ask the owner before changing them.
++
++Communities that no proposal, budget investment or legislation proposal points to (left by
++proposals deleted for good in the past; the development database has none) keep their topics
++hidden by `RetiredProposals`. Check the live database and decide before removing it.
++
++Then remove the temporary code listed under deploy 1. Removing `ignored_columns` is safe then,
++because the columns no longer exist.
++
++Deploy 3's code must not serve before its migration has run: without the temporary filters, rows
++that still name `Proposal` break pages. Capistrano migrates first; confirm that for anything else.
++And deploy 2's code, still serving meanwhile, must keep working next to the new release.
++
++## Deploy 1: the code (shipped)
+ 
+ ### What people will notice
+ 
+@@ -43,7 +178,7 @@ When deploy 1 has shipped, write the date here and start deploy 2.
+   proposals. Its English label now says so.
+ - Pasting a legislation proposal's address into "Related content" is now refused with the usual
+   "link not valid" message. Before, it was saved and then the page it was added to crashed.
+-- Background jobs about proposals that are still queued during the deploy fail without sending or
++- Background jobs about proposals that were still queued during the deploy fail without sending or
+   changing anything. Some are retried first, so the error tracker may report them a few times.
+ 
+ ### To edit by hand (content stored in the database)
+@@ -53,15 +188,6 @@ When deploy 1 has shipped, write the date here and start deploy 2.
+ - Any banner, widget card, content block, custom page, menu or admin notification that links to
+   `/proposals`. The development database had no such links; check the live site.
+ 
+-### Shipping it
+-
+-Deploy as usual. There are no migrations, so going back to the previous release is safe. Afterwards,
+-open the home page, a debate, a budget investment, the proposals list of a legislation process, and
+-the admin and moderation home pages. `/proposals` should say "page not found".
+-
+-Do not leave a long gap before deploys 2 and 3: the temporary filters below add a little work to
+-every query for comments, topics, polls and notifications.
+-
+ ### What changed (for a developer)
+ 
+ - Deleted the models, controllers, components, views, GraphQL types, helpers, mailers, routes,
+@@ -74,7 +200,7 @@ every query for comments, topics, polls and notifications.
+   citizen proposal, and the proposal page needed a new fragment cache key.
+ - **Never delete** the settings `max_votes_for_proposal_edit`, `proposal_code_prefix` or
+   `votes_for_proposal_success`: legislation proposals use them.
+-- No migrations; `db/schema.rb` is unchanged.
++- No migrations.
+ 
+ ### Temporary code, to remove in deploy 3
+ 
+@@ -92,71 +218,6 @@ every query for comments, topics, polls and notifications.
+ - `spec/requests/retired_proposals_spec.rb`.
+ - Optionally, the `"without_citizen_proposals"` cache key markers in three views.
+ 
+-## Deploy 2: tables and columns (plan)
+-
+-Start only when deploy 1 is running on every server.
+-
+-**Before writing it, ask the hosting person where files written during a migration end up, and
+-whether that place survives later deploys.** Use `db/dumps/`, add it to `.gitignore`, and add it to
+-`linked_dirs` in `config/deploy.rb` (Capistrano deletes old releases, and anything only inside them).
+-With Docker it needs a volume. The files hold personal data (for instance national ID numbers in
+-`proposals.responsible_name`): restrict access and never commit them.
+-
+-One migration, in a transaction, that runs for every tenant (put the tenant in the file names):
+-
+-1. Save and delete the rows that can only be recognised through what is about to be dropped.
+-
+-   Dashboard polls (`polls.related_type` not empty, hidden ones too) with everything hanging from
+-   them: questions, options, videos, translations, answers, partial results, recounts, voters, booth
+-   and officer assignments, ballot sheets, geozone links, votation types, images, documents,
+-   comments with their votes and flags, notifications, activities, SDG links and reviews, reports,
+-   stats versions.
+-
+-   Map locations with a `proposal_id`.
+-
+-   Proposals' communities (`SELECT community_id FROM proposals`, never one used by a budget
+-   investment or a legislation proposal) with their topics, the comments on those (with votes and
+-   flags) and notifications about them.
+-
+-2. Save the columns: `poll_questions.proposal_id`, `tags.proposals_count`,
+-   `users.email_digest`, `users.failed_email_digests_count`, `users.recommended_proposals`,
+-   `notifications.emailed_at` (with each row's `id`).
+-3. Save the tables: `proposals`, `proposal_translations`, `proposal_notifications`,
+-   `dashboard_actions`, `dashboard_executed_actions`, `dashboard_administrator_tasks`, `links`.
+-4. Check the row counts in the files, then drop those columns, `map_locations.proposal_id`,
+-   `polls.related_type`, `polls.related_id` and those tables. Make `down` refuse to run.
+-   Do all the saving first and the drops last: dropping a column locks its table (`users` is one of
+-   them) until the transaction ends.
+-
+-Also: remove the dashboard poll from `spec/requests/retired_proposals_spec.rb` (it writes
+-`polls.related_type`). Keep the `ignored_columns` until deploy 3.
+-
+-Deploy 1's code has been tested against the database as it will be after these drops.
+-
+-## Deploy 3: tidy up (plan)
+-
+-Save to files, then delete, for every tenant:
+-
+-- Rows pointing at `Proposal` or `ProposalNotification`: comments (hidden ones and replies too) and
+-  the votes and flags on them; votes, flags, follows, taggings (then recount
+-  `tags.taggings_count`), activities, notifications, documents, images, related contents and their
+-  scores, SDG links and reviews, remote translations, ML summary comments, milestones (with
+-  translations), progress bars, signature sheets and their signatures. Include activities and
+-  notifications about the deleted comments.
+-- Documents and links of dashboard actions. For all deleted documents and images, also handle the
+-  Active Storage records, and decide with the owner whether to keep copies of the uploaded files.
+-- These `settings` rows: `process.proposals`, `sdg.process.proposals`,
+-  `homepage.widgets.feeds.proposals`, `feature.featured_proposals`, `featured_proposals_number`,
+-  `feature.user.recommendations_on_proposals`, `feature.dashboard.notification_emails`,
+-  `months_to_archive_proposals`, `proposal_notification_minimum_interval_in_days` and the eight
+-  starting with `proposals.`.
+-- The `proposals` widget feed and web section (with its banner sections), `i18n_contents` about
+-  proposals, queued or failed `delayed_jobs` that mention them, and the generated
+-  `public/machine_learning/data/*proposals*.json` files (copy first).
+-- Editorial content still linking to `/proposals`: ask the owner before changing it.
+-
+-Then remove the temporary code listed under deploy 1.
+-
+ ## Spanish still to translate
+ 
+ Spanish still has the old wording (mentioning proposals) for these keys:
+@@ -172,9 +233,32 @@ Spanish still has the old wording (mentioning proposals) for these keys:
+ - `settings.votes_for_proposal_success`, `settings.votes_for_proposal_success_description`
+ - `verification.letter.edit.see_all`, `verification.letter.new.go_to_index`
+ 
+-`admin.menu.tags` has no Spanish text.
++`admin.menu.tags` has no Spanish text. Deploy 2 added no texts.
++
++## How the deploys were checked
++
++### Deploy 2 (2026-12-24)
++
++Everything on scratch copies; the development database was not migrated.
++
++- Full test suite on the new structure: 4,000 examples, 0 failures. Both seed scripts and the
++  tasks Capistrano runs after migrating also run. There are still no browser tests.
++- Nothing lost: the old database rebuilt from a migrated copy plus the saved files matches the
++  original, all 138 tables (apart from the list of migrations run). Also with extra made-up cases,
++  and as a database user without superuser rights.
++- No downtime: the migration ran while the deploy 1 release served page loads, form submissions
++  and a background writer. No request failed. The slowest page took about 2 seconds. Database
++  connections opened before the columns disappeared keep working.
++- **A bug found this way and fixed:** locking the dropped tables fully at the start made adding a
++  poll question wait, because PostgreSQL checks the empty `poll_questions.proposal_id` against
++  `proposals`. Keep that in mind for any later migration: see `lock_tables` in this one.
++- Safe failure: with a table held busy, or with no room for the files, it gives up and removes
++  nothing.
++- A second tenant, and a trial run of the Capistrano file-sharing steps.
++- Not checked: your real server, its data volume and how long saving it takes. Readers carry on
++  while the files are written; changes to the proposal tables wait, and nothing uses them now.
+ 
+-## How deploy 1 was checked (2026-12-24)
++### Deploy 1 (2026-12-24)
+ 
+ - Full test suite: 4,000 examples, 0 failures. The suite in this repository has no browser tests
+   (`spec/system`), so nothing exercised JavaScript in a browser.
+diff --git a/spec/requests/retired_proposals_spec.rb b/spec/requests/retired_proposals_spec.rb
+index 5d53f46..83e7038 100644
+--- a/spec/requests/retired_proposals_spec.rb
++++ b/spec/requests/retired_proposals_spec.rb
+@@ -63,11 +63,6 @@ describe "Data left behind by citizen proposals" do
+     topic = create(:topic, community: community, author: user, title: "Topic about a proposal")
+     create(:comment, commentable: topic, body: "Comment on a proposal topic", user: user)
+ 
+-    poll = create(:poll, name: "Poll from a proposal dashboard", author: user)
+-    create(:poll_voter, poll: poll, user: user)
+-    create(:comment, commentable: poll, body: "Comment on a proposal poll", user: user)
+-    Poll.where(id: poll.id).update_all(related_type: "Proposal", related_id: retired_id)
+-
+     Widget::Feed.insert!({ kind: "proposals", created_at: Time.current, updated_at: Time.current })
+     Setting["homepage.widgets.feeds.proposals"] = true
+     Setting["homepage.widgets.feeds.debates"] = true
+@@ -78,7 +73,7 @@ describe "Data left behind by citizen proposals" do
+     get path
+ 
+     expect(response).to have_http_status(:ok), "#{path} returned #{response.status}"
+-    expect(response.body).not_to include("about a proposal", "on a proposal", "proposal dashboard")
++    expect(response.body).not_to include("about a proposal", "on a proposal")
+   end
+ 
+   it "keeps the pages of someone who took part in proposals working" do
